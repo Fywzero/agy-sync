@@ -7,9 +7,9 @@
 [![Platform: macOS & Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey.svg)]()
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Stdlib%20Only-brightgreen.svg)]()
 
-**Event-driven, SQLite-WAL-safe, zero-staging multi-device sync & 3-2-1 backup for [Google Antigravity](https://antigravity.google/).**
+**Event-driven, SQLite-WAL-safe, zero-staging multi-device sync & 3-2-1 backup for [Google Antigravity](https://antigravity.google/) (AGY).**
 
-Keep your conversations, titles, brain artifacts, and global rules synchronized in sub-second latency across your desktop workstation, laptop, and home/office nodes over SSH / Tailscale — without cloud vendor lock-in, duplicate disk mirrors, SQLite corruption, or unread notification popups.
+Synchronize Google Antigravity conversations, chat history, titles, brain artifacts, and global `GEMINI.md` rules across multiple machines (macOS & Linux — e.g., MacBook, Mac Studio, Linux workstation) in sub-second latency over your own SSH / Tailscale network — without cloud vendor lock-in, duplicate disk mirrors, SQLite WAL corruption, or unread notification popups. Ships as both a standalone daemon and an official-format Antigravity Plugin.
 
 ---
 

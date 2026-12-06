@@ -7,9 +7,9 @@
 [![Platform: macOS & Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey.svg)]()
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Stdlib%20Only-brightgreen.svg)]()
 
-**事件驱动、SQLite WAL 安全、零冗余落盘的 [Google Antigravity](https://antigravity.google/) 多端实时同步与 3-2-1 冷备份工具。**
+**事件驱动、SQLite WAL 安全、零冗余落盘的 [Google Antigravity](https://antigravity.google/)（AGY）多设备同步、对话记录迁移与 3-2-1 冷备份工具。**
 
-通过你自己的 SSH / Tailscale 私有网络，在台式工作站、笔记本及家庭/工作室常驻节点之间实现亚秒级对话、标题、`brain` 产物及全局规则同步——无第三方云锁定、无双倍磁盘镜像开销、不损坏 SQLite WAL、不弹出假未读提醒。
+解决 Google Antigravity 换电脑同步对话记录、MacBook / Mac Studio / Linux 多端实时同步与本地历史备份痛点：通过你自己的 SSH / Tailscale 私有网络实现亚秒级对话、标题、`brain` 产物及 `GEMINI.md` 全局规则同步——无第三方云锁定、无双倍磁盘镜像开销、不损坏 SQLite WAL、不弹出假未读提醒，同时提供独立后台守护进程与 Antigravity 原生插件两种形态。
 
 ---
 
