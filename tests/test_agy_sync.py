@@ -223,6 +223,46 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
             finally:
                 agy_sync.LOCAL_AGY = orig_local
 
+    def test_unindexed_imported_conversation_prevents_hub_repull_loop(self):
+        cid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "conversations").mkdir(parents=True)
+            (root / "annotations").mkdir(parents=True)
+            (root / "conversations" / ("%s.db" % cid)).write_bytes(b"sqlite-dummy")
+            (root / "annotations" / ("%s.pbtxt" % cid)).write_text(
+                'title:"[Laptop] Cross-account test"\n', encoding="utf-8"
+            )
+            # Empty conversation_summaries.db (simulating live LS not yet indexing new .db)
+            summ_db = root / "conversation_summaries.db"
+            conn = sqlite3.connect(str(summ_db))
+            conn.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT, title TEXT, step_count INTEGER, "
+                "last_modified_time TEXT, status TEXT, source TEXT, workspace_uris TEXT)"
+            )
+            conn.commit()
+            conn.close()
+
+            orig_local = agy_sync.LOCAL_AGY
+            try:
+                agy_sync.LOCAL_AGY = root
+                wm = {cid: [49, 1796563032.787]}
+                cat, _ = agy_sync.read_local_catalog(
+                    "Workstation",
+                    {},
+                    ["Workstation", "Laptop"],
+                    agy_sync.build_prefix_re({"Workstation", "Laptop"}),
+                    imported_watermarks=wm,
+                )
+                self.assertIn(cid, cat)
+                self.assertEqual(cat[cid]["steps"], 49)
+                self.assertEqual(cat[cid]["origin"], "Laptop")
+                self.assertFalse(agy_sync.is_remote_newer({"steps": 49, "mtime": 1796563032.787}, cat[cid]))
+                self.assertTrue(agy_sync.is_remote_newer({"steps": 50, "mtime": 1796563050.0}, cat[cid]))
+            finally:
+                agy_sync.LOCAL_AGY = orig_local
+
 
 if __name__ == "__main__":
     unittest.main()

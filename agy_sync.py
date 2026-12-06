@@ -920,6 +920,37 @@ def read_local_catalog(
                 "has_pb": pb_file.exists() and not db_file.exists(),
             }
 
+    # Include already-imported conversations present on disk that a running language_server
+    # has not yet indexed into conversation_summaries.db (prevents repeated Hub re-pulls).
+    for cid, wm in imp_wm.items():
+        if cid in catalog or not UUID_RE.match(str(cid)):
+            continue
+        if not (isinstance(wm, list) and len(wm) >= 2):
+            continue
+        db_file = convs_dir / ("%s.db" % cid)
+        pb_file = convs_dir / ("%s.pb" % cid)
+        if not db_file.exists() and not pb_file.exists():
+            continue
+        ann_file = ann_dir / ("%s.pbtxt" % cid)
+        raw_title = extract_pbtxt_title(safe_read_small_text(ann_file)) if ann_file.exists() else ""
+        if cid not in origins:
+            detected_origin = _extract_known_prefix(raw_title, known_machines)
+            origins[cid] = detected_origin if detected_origin else this_machine
+            origins_changed = True
+        catalog[cid] = {
+            "cid": cid,
+            "steps": int(wm[0]),
+            "mtime": round(float(wm[1]), 3),
+            "last_modified_time": "",
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "source": "",
+            "workspace_uris": "",
+            "title": prefix_re.sub("", raw_title).strip()[:MAX_TITLE_CHARS],
+            "origin": origins[cid],
+            "has_db": db_file.exists(),
+            "has_pb": pb_file.exists() and not db_file.exists(),
+        }
+
     return catalog, origins_changed
 
 
