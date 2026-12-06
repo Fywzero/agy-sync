@@ -153,6 +153,39 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
             self.assertFalse(agy_sync.load_config(cfg_no_rpc)["sync"]["use_local_rpc"])
             self.assertIsNone(agy_sync.get_running_ls_info(use_local_rpc=False))
 
+    def test_defer_to_pending_preserves_brain_artifacts(self):
+        cid = "11111111-2222-3333-4444-555555555555"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "bundle"
+            pending = root / "pending"
+            (bundle / "conversations").mkdir(parents=True)
+            (bundle / "brain" / cid).mkdir(parents=True)
+            (bundle / "conversations" / ("%s.db" % cid)).write_bytes(b"sqlite-dummy")
+            (bundle / "brain" / cid / "plan.md").write_text("# Plan\n", encoding="utf-8")
+
+            orig_pending = agy_sync.PENDING_DIR
+            try:
+                agy_sync.PENDING_DIR = pending
+                res = agy_sync.import_conversation_bundle(
+                    bundle_root=bundle,
+                    cid=cid,
+                    meta={"cid": cid, "steps": 5, "mtime": 1000.0, "origin": "Laptop"},
+                    this_machine="Workstation",
+                    origins={},
+                    busy_cids={cid},
+                    ls_info=None,
+                    known_machines={"Workstation", "Laptop"},
+                    prefix_re=agy_sync.build_prefix_re({"Workstation", "Laptop"}),
+                    title_prefix_enabled=True,
+                    allow_defer_to_pending=True,
+                )
+                self.assertEqual(res, "deferred")
+                self.assertTrue((pending / "conversations" / ("%s.db" % cid)).exists())
+                self.assertTrue((pending / "brain" / cid / "plan.md").exists())
+            finally:
+                agy_sync.PENDING_DIR = orig_pending
+
 
 if __name__ == "__main__":
     unittest.main()

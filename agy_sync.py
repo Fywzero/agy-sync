@@ -567,7 +567,7 @@ def ssh_base_args(connect_timeout: int = 3) -> List[str]:
 
 
 def ssh_shell_opt_str(connect_timeout: int = 4) -> str:
-    return " ".join(ssh_base_args(connect_timeout))
+    return " ".join(shlex.quote(a) for a in ssh_base_args(connect_timeout))
 
 
 def check_ssh_host(target: str, timeout: int = 2) -> bool:
@@ -622,23 +622,16 @@ def run_rsync(
 # ---------------- Local Language Server Introspection ----------------
 
 
-def get_running_ls_info(use_local_rpc: bool = True) -> Optional[Dict[str, Any]]:
-    """Return {'pid', 'address', 'csrfToken'} if local Antigravity language_server RPC is enabled & alive."""
-    if not use_local_rpc:
-        return None
-
-    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if env_addr and env_token:
-        return {"pid": None, "address": env_addr, "csrfToken": env_token}
-
+def _discover_local_ls_daemon() -> List[Dict[str, Any]]:
+    """Return alive local language_server entries from daemon/hub_*.json, newest first."""
     daemon_dir = LOCAL_AGY / "daemon"
     if not daemon_dir.exists():
-        return None
+        return []
     try:
         hubs = sorted(daemon_dir.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
-        return None
+        return []
+    alive: List[Dict[str, Any]] = []
     for hub_file in hubs:
         info = load_json(hub_file, None)
         if not isinstance(info, dict):
@@ -650,13 +643,42 @@ def get_running_ls_info(use_local_rpc: bool = True) -> Optional[Dict[str, Any]]:
             continue
         try:
             os.kill(int(pid), 0)
-            return {
-                "pid": int(pid),
-                "address": "127.0.0.1:%d" % int(port),
-                "csrfToken": str(token),
-            }
+            alive.append(
+                {
+                    "pid": int(pid),
+                    "httpPort": int(port),
+                    "address": "127.0.0.1:%d" % int(port),
+                    "csrfToken": str(token),
+                }
+            )
         except OSError:
             continue
+    return alive
+
+
+def get_running_ls_info(use_local_rpc: bool = True) -> Optional[Dict[str, Any]]:
+    """Return {'pid', 'address', 'csrfToken'} if local Antigravity language_server RPC is enabled & alive."""
+    if not use_local_rpc:
+        return None
+
+    alive_daemons = _discover_local_ls_daemon()
+
+    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if env_addr and env_token:
+        matched_pid: Optional[int] = None
+        env_port_str = env_addr.rsplit(":", 1)[-1] if ":" in env_addr else ""
+        for entry in alive_daemons:
+            if env_port_str and str(entry["httpPort"]) == env_port_str:
+                matched_pid = entry["pid"]
+                break
+        if matched_pid is None and alive_daemons:
+            matched_pid = alive_daemons[0]["pid"]
+        return {"pid": matched_pid, "address": env_addr, "csrfToken": env_token}
+
+    if alive_daemons:
+        top = alive_daemons[0]
+        return {"pid": top["pid"], "address": top["address"], "csrfToken": top["csrfToken"]}
     return None
 
 
@@ -989,6 +1011,14 @@ def import_conversation_bundle(
             src_chap = bundle_root / "chapter_titles" / ("%s.pb" % cid)
             if src_chap.exists():
                 shutil.copy2(str(src_chap), str(PENDING_DIR / "chapter_titles" / src_chap.name))
+            src_brain = bundle_root / "brain" / cid
+            if src_brain.exists():
+                run_rsync(
+                    "%s/" % str(src_brain),
+                    "%s/" % str(PENDING_DIR / "brain" / cid),
+                    excludes=BRAIN_EXCLUDES,
+                    update=True,
+                )
             atomic_write_json(PENDING_DIR / "meta" / ("%s.json" % cid), meta)
             log(
                 "Deferred active conversation %s (%d steps) to pending/"
@@ -1546,9 +1576,22 @@ def push_deltas(
                             timeout=45,
                         )
                 if ok_conv:
+                    latest_hm, latest_ho = fetch_hub_manifest(hub_host, hub_remote_dir)
+                    latest_convs = (
+                        latest_hm.get("conversations")
+                        if isinstance(latest_hm.get("conversations"), dict)
+                        else {}
+                    )
                     merged_convs = dict(hub_convs)
+                    for k_cid, k_meta in (latest_convs or {}).items():
+                        if isinstance(k_meta, dict) and is_remote_newer(k_meta, merged_convs.get(k_cid)):
+                            merged_convs[k_cid] = k_meta
                     for cid in hub_ready:
-                        merged_convs[cid] = local_catalog[cid]
+                        loc_m = local_catalog[cid]
+                        if is_remote_newer(loc_m, merged_convs.get(cid)) or force_all:
+                            merged_convs[cid] = loc_m
+                    known_set = set(cfg.get("known_machines") or [])
+                    merge_origins_dict(origins, latest_ho, known_set)
                     new_manifest = {"conversations": merged_convs, "updated_at": round(time.time(), 3)}
                     man_file = bundle / "manifest.json"
                     orig_file = bundle / "origins.json"
