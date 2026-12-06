@@ -186,6 +186,43 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
             finally:
                 agy_sync.PENDING_DIR = orig_pending
 
+    def test_imported_watermark_prevents_equal_step_reimport_loop(self):
+        cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            convs = root / "conversations"
+            convs.mkdir(parents=True)
+            (convs / ("%s.db" % cid)).write_bytes(b"dummy")
+            summ_db = root / "conversation_summaries.db"
+            conn = sqlite3.connect(str(summ_db))
+            conn.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT, title TEXT, step_count INTEGER, "
+                "last_modified_time TEXT, status TEXT, source TEXT, workspace_uris TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid, "Test", 927, "2026-12-05T03:08:25Z", "CASCADE_RUN_STATUS_IDLE", "", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            orig_local = agy_sync.LOCAL_AGY
+            try:
+                agy_sync.LOCAL_AGY = root
+                wm = {cid: [927, 1796474948.823]}
+                cat, _ = agy_sync.read_local_catalog(
+                    "Laptop",
+                    {cid: "Workstation"},
+                    ["Laptop", "Workstation"],
+                    agy_sync.build_prefix_re({"Laptop", "Workstation"}),
+                    imported_watermarks=wm,
+                )
+                hub_meta = {"steps": 927, "mtime": 1796474948.823}
+                self.assertFalse(agy_sync.is_remote_newer(hub_meta, cat[cid]))
+            finally:
+                agy_sync.LOCAL_AGY = orig_local
+
 
 if __name__ == "__main__":
     unittest.main()

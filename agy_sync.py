@@ -900,10 +900,10 @@ def read_local_catalog(
             eff_epoch = lmt_epoch if lmt_epoch > 0 else file_mtime
             eff_steps = int(steps or 0)
 
-            # Respect already-imported DB watermark when running LS hasn't flushed step_count yet
+            # Respect already-imported DB watermark when running LS hasn't flushed step_count/mtime yet
             wm = imp_wm.get(cid)
-            if isinstance(wm, list) and len(wm) >= 2 and int(wm[0]) > eff_steps:
-                eff_steps = int(wm[0])
+            if isinstance(wm, list) and len(wm) >= 2 and int(wm[0]) >= eff_steps:
+                eff_steps = max(eff_steps, int(wm[0]))
                 eff_epoch = max(eff_epoch, float(wm[1]))
 
             catalog[cid] = {
