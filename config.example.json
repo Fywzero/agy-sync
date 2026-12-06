@@ -1,0 +1,59 @@
+{
+  "machine_name": "Workstation",
+  "known_machines": [
+    "Workstation",
+    "Laptop"
+  ],
+  "title_prefix_enabled": true,
+  "peers": [
+    {
+      "name": "Laptop",
+      "ssh_targets": [
+        "alice@100.64.0.2"
+      ]
+    }
+  ],
+  "hub": {
+    "ssh_targets": [
+      "hubuser@192.168.1.50",
+      "hubuser@100.64.0.10"
+    ],
+    "remote_dir": "~/.gemini/agy-hub"
+  },
+  "sync": {
+    "debounce_sec": 2.0,
+    "max_debounce_wait_sec": 12.0,
+    "hub_poll_interval_sec": 45.0,
+    "sleep_jump_threshold_sec": 12.0,
+    "max_self_rss_mb": 200,
+    "sync_gemini_md": true,
+    "sync_config_projects": true,
+    "remote_python": "python3"
+  },
+  "cold_backup": {
+    "enabled": true,
+    "interval_sec": 86400,
+    "target_dir": "",
+    "local_mount_rules": [
+      {
+        "mount_point": "/Volumes/ExternalDrive",
+        "exclude_fs_types": [
+          "smbfs",
+          "nfs"
+        ],
+        "subpath": "antigravity-backup/workstation"
+      }
+    ],
+    "network_mount_rules": [
+      {
+        "mount_markers": [
+          "192.168.1.20",
+          "nas.local"
+        ],
+        "mount_prefix": "/Volumes/",
+        "subpath": "antigravity-backup/laptop"
+      }
+    ]
+  },
+  "seed_origins": {}
+}

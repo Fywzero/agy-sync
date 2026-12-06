@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+.venv/
+venv/
+config.json
+local_state.json
+origins.json
+*.log
+*.bak*
+*.tmp
+.staging_*
+inbox/
+pending/

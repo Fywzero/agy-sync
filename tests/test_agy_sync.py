@@ -1,0 +1,139 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import agy_sync
+
+
+class TestAgySyncSafetyAndCore(unittest.TestCase):
+    def test_pbtxt_quote_and_backslash_idempotency_1000x(self):
+        """Ensure 1,000 repeated updates never trigger backslash/quote exponential growth."""
+        tricky_title = '[Laptop] Fix "let me check \\ path\\to\\file" — 测试标题\nline2'
+        text = 'last_user_view_time:{seconds:100  nanos:0}\n'
+
+        for i in range(1000):
+            text = agy_sync.build_updated_pbtxt(text, tricky_title, 200 + i)
+            parsed = agy_sync.extract_pbtxt_title(text)
+            expected_clean = tricky_title.replace("\n", " ")
+            self.assertEqual(parsed, expected_clean)
+            self.assertLess(len(text), 1024)
+
+        # Verify subsequent title-only update produces byte-identical output
+        once = agy_sync.build_updated_pbtxt(text, tricky_title, 0)
+        twice = agy_sync.build_updated_pbtxt(once, tricky_title, 0)
+        self.assertEqual(once, twice)
+
+    def test_safe_read_small_text_oversized_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "huge.pbtxt"
+            p.write_bytes(b"a" * (agy_sync.MAX_META_FILE_BYTES + 1024))
+            content = agy_sync.safe_read_small_text(p)
+            self.assertEqual(len(content), 4096)
+
+    def test_format_title_preserves_non_machine_brackets(self):
+        known = {"Workstation", "Laptop"}
+        prefix_re = agy_sync.build_prefix_re(known)
+
+        # Should preserve [BUG] tag while adding [Laptop] origin on Workstation
+        out1 = agy_sync.format_title_for_machine(
+            "[Laptop] [BUG] Fix OAuth callback", "Laptop", "Workstation", prefix_re, True
+        )
+        self.assertEqual(out1, "[Laptop] [BUG] Fix OAuth callback")
+
+        # Should strip [Laptop] on Laptop itself, keeping [BUG]
+        out2 = agy_sync.format_title_for_machine(
+            "[Laptop] [BUG] Fix OAuth callback", "Laptop", "Laptop", prefix_re, True
+        )
+        self.assertEqual(out2, "[BUG] Fix OAuth callback")
+
+        # Should collapse accidental double prefixes
+        out3 = agy_sync.format_title_for_machine(
+            "[Workstation] [Laptop] Hello", "Workstation", "Laptop", prefix_re, True
+        )
+        self.assertEqual(out3, "[Workstation] Hello")
+
+        # Prefix disabled mode removes known machine tags cleanly
+        out4 = agy_sync.format_title_for_machine(
+            "[Laptop] Hello", "Laptop", "Workstation", prefix_re, False
+        )
+        self.assertEqual(out4, "Hello")
+
+    def test_is_remote_newer_logical_ordering(self):
+        self.assertTrue(agy_sync.is_remote_newer({"steps": 1, "mtime": 100.0}, None))
+        self.assertTrue(
+            agy_sync.is_remote_newer({"steps": 10, "mtime": 100.0}, {"steps": 9, "mtime": 999.0})
+        )
+        self.assertFalse(
+            agy_sync.is_remote_newer({"steps": 9, "mtime": 999.0}, {"steps": 10, "mtime": 100.0})
+        )
+        # Same step count requires > 2.0s difference
+        self.assertFalse(
+            agy_sync.is_remote_newer({"steps": 10, "mtime": 101.5}, {"steps": 10, "mtime": 100.0})
+        )
+        self.assertTrue(
+            agy_sync.is_remote_newer({"steps": 10, "mtime": 103.0}, {"steps": 10, "mtime": 100.0})
+        )
+
+    def test_load_config_with_null_hub_and_rules(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "machine_name": "Workstation",
+                        "peers": [{"name": "Laptop", "ssh_targets": ["alice@10.0.0.2"]}],
+                        "hub": None,
+                        "cold_backup": {"enabled": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = agy_sync.load_config(cfg_path)
+            self.assertEqual(cfg["machine_name"], "Workstation")
+            self.assertEqual(cfg["known_machines"], ["Laptop", "Workstation"])
+            self.assertIsNone(cfg["hub"])
+            self.assertFalse(cfg["cold_backup"]["enabled"])
+
+            with self.assertRaises(agy_sync.ConfigNotFoundError):
+                agy_sync.load_config(Path(td) / "missing.json")
+
+    def test_sqlite_backup_snapshot_wal_to_delete(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src.db"
+            dst = Path(td) / "dst.db"
+
+            conn = sqlite3.connect(str(src))
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+            conn.execute("INSERT INTO items VALUES (1, 'hello');")
+            conn.commit()
+            # Keep an uncheckpointed write in WAL while backing up
+            conn.execute("INSERT INTO items VALUES (2, 'from_wal');")
+            conn.commit()
+
+            agy_sync.sqlite_backup_snapshot(src, dst, mtime=1700000000.0)
+            conn.close()
+
+            self.assertTrue(dst.exists())
+            self.assertFalse(Path(str(dst) + "-wal").exists())
+
+            dst_conn = sqlite3.connect(str(dst))
+            mode = dst_conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            rows = dst_conn.execute("SELECT id, val FROM items ORDER BY id;").fetchall()
+            dst_conn.close()
+
+            self.assertEqual(mode.lower(), "delete")
+            self.assertEqual(rows, [(1, "hello"), (2, "from_wal")])
+            self.assertAlmostEqual(dst.stat().st_mtime, 1700000000.0, delta=1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
