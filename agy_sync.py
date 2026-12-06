@@ -337,6 +337,7 @@ def load_config(config_path: Path) -> Dict[str, Any]:
         "sync_gemini_md": bool(raw_sync.get("sync_gemini_md", True)),
         "sync_config_projects": bool(raw_sync.get("sync_config_projects", True)),
         "remote_python": str(raw_sync.get("remote_python") or "python3").strip(),
+        "use_local_rpc": bool(raw_sync.get("use_local_rpc", True)),
     }
 
     raw_cb = raw.get("cold_backup") if isinstance(raw.get("cold_backup"), dict) else {}
@@ -437,6 +438,7 @@ def run_init_wizard(args: argparse.Namespace, config_path: Path) -> int:
             "sync_gemini_md": True,
             "sync_config_projects": True,
             "remote_python": "python3",
+            "use_local_rpc": True,
         },
         "cold_backup": {
             "enabled": bool(backup_dir),
@@ -620,8 +622,16 @@ def run_rsync(
 # ---------------- Local Language Server Introspection ----------------
 
 
-def get_running_ls_info() -> Optional[Dict[str, Any]]:
-    """Return {'pid', 'httpPort', 'csrfToken'} if local Antigravity language_server is alive."""
+def get_running_ls_info(use_local_rpc: bool = True) -> Optional[Dict[str, Any]]:
+    """Return {'pid', 'address', 'csrfToken'} if local Antigravity language_server RPC is enabled & alive."""
+    if not use_local_rpc:
+        return None
+
+    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if env_addr and env_token:
+        return {"pid": None, "address": env_addr, "csrfToken": env_token}
+
     daemon_dir = LOCAL_AGY / "daemon"
     if not daemon_dir.exists():
         return None
@@ -640,7 +650,11 @@ def get_running_ls_info() -> Optional[Dict[str, Any]]:
             continue
         try:
             os.kill(int(pid), 0)
-            return {"pid": int(pid), "httpPort": int(port), "csrfToken": str(token)}
+            return {
+                "pid": int(pid),
+                "address": "127.0.0.1:%d" % int(port),
+                "csrfToken": str(token),
+            }
         except OSError:
             continue
     return None
@@ -649,7 +663,7 @@ def get_running_ls_info() -> Optional[Dict[str, Any]]:
 def ls_rpc_post(
     ls_info: Dict[str, Any], path: str, payload: Dict[str, Any], timeout: float = 2.5
 ) -> Optional[Dict[str, Any]]:
-    url = "http://127.0.0.1:%d%s" % (ls_info["httpPort"], path)
+    url = "http://%s%s" % (ls_info["address"], path)
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -669,7 +683,7 @@ def ls_rpc_post(
 
 
 def get_busy_local_conversations(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
-    """Identify conversations currently open in language_server FD table or loaded in CascadeManager RAM."""
+    """Identify conversations currently open in language_server FD table or actively running via ConversationService."""
     busy: Set[str] = set()
     convs_dir = LOCAL_AGY / "conversations"
 
@@ -687,65 +701,66 @@ def get_busy_local_conversations(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
     if not ls_info:
         return busy
 
-    prefix = str(convs_dir) + "/"
-    pid_str = str(ls_info["pid"])
-
-    # 2a. Inspect open file descriptors via /proc on Linux
-    proc_fd_dir = Path("/proc/%s/fd" % pid_str)
-    if proc_fd_dir.exists():
-        try:
-            for fd_entry in proc_fd_dir.iterdir():
-                try:
-                    target = os.readlink(str(fd_entry))
-                except OSError:
-                    continue
-                if target.startswith(prefix):
-                    fname = target[len(prefix) :]
-                    for suffix in (".db-wal", ".db-shm", ".db"):
-                        if fname.endswith(suffix):
-                            cid = fname[: -len(suffix)]
-                            if UUID_RE.match(cid):
-                                busy.add(cid)
-                            break
-        except OSError:
-            pass
-    else:
-        # 2b. Inspect open file descriptors via lsof on macOS / BSD
-        lsof_bin = shutil.which("lsof") or (
-            "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None
-        )
-        if lsof_bin:
+    # 2. Check open file descriptors of local language_server (macOS lsof / Linux /proc/<pid>/fd)
+    if ls_info.get("pid"):
+        prefix = str(convs_dir) + "/"
+        pid_str = str(ls_info["pid"])
+        proc_fd_dir = Path("/proc/%s/fd" % pid_str)
+        if proc_fd_dir.exists():
             try:
-                out = subprocess.check_output(
-                    [lsof_bin, "-Fn", "-p", pid_str],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                )
-                for line in out.splitlines():
-                    if line.startswith("n" + prefix):
-                        fname = line[1 + len(prefix) :]
+                for fd_entry in proc_fd_dir.iterdir():
+                    try:
+                        target = os.readlink(str(fd_entry))
+                    except OSError:
+                        continue
+                    if target.startswith(prefix):
+                        fname = target[len(prefix) :]
                         for suffix in (".db-wal", ".db-shm", ".db"):
                             if fname.endswith(suffix):
                                 cid = fname[: -len(suffix)]
                                 if UUID_RE.match(cid):
                                     busy.add(cid)
                                 break
-            except Exception:
+            except OSError:
                 pass
+        else:
+            lsof_bin = shutil.which("lsof") or (
+                "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None
+            )
+            if lsof_bin:
+                try:
+                    out = subprocess.check_output(
+                        [lsof_bin, "-Fn", "-p", pid_str],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    for line in out.splitlines():
+                        if line.startswith("n" + prefix):
+                            fname = line[1 + len(prefix) :]
+                            for suffix in (".db-wal", ".db-shm", ".db"):
+                                if fname.endswith(suffix):
+                                    cid = fname[: -len(suffix)]
+                                    if UUID_RE.match(cid):
+                                        busy.add(cid)
+                                    break
+                except Exception:
+                    pass
 
-    # 3. Check trajectories currently resident in CascadeManager memory
+    # 3. Check actively running conversations via official ConversationService/ListConversations
     resp = ls_rpc_post(
         ls_info,
-        "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories",
-        {},
+        "/product.v1.ConversationService/ListConversations",
+        {"pageSize": 100, "includeArchived": False},
         timeout=2.0,
     )
     if isinstance(resp, dict):
-        summaries = resp.get("trajectorySummaries") or resp.get("trajectory_summaries") or {}
-        if isinstance(summaries, dict):
-            for cid in summaries.keys():
-                if UUID_RE.match(str(cid)):
-                    busy.add(str(cid))
+        for conv in resp.get("conversations") or []:
+            if not isinstance(conv, dict):
+                continue
+            cid = str(conv.get("id") or "")
+            run_state = str((conv.get("state") or {}).get("runState") or "")
+            if UUID_RE.match(cid) and run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+                busy.add(cid)
 
     return busy
 
@@ -1856,7 +1871,7 @@ def run_sync_cycle(
             except OSError:
                 pass
 
-        ls_info = get_running_ls_info()
+        ls_info = get_running_ls_info(use_local_rpc=sync_cfg["use_local_rpc"])
         busy_cids = get_busy_local_conversations(ls_info)
         imported_wm: Dict[str, List[Any]] = state.setdefault("imported", {})
         local_catalog, _ = read_local_catalog(
@@ -2078,7 +2093,7 @@ def run_daemon(cfg: Dict[str, Any], verbose: bool = False) -> int:
     last_change_at: Optional[float] = None
     last_hub_poll = time.time()
     last_wall = time.time()
-    was_ls_running = get_running_ls_info() is not None
+    was_ls_running = get_running_ls_info(use_local_rpc=sync_cfg["use_local_rpc"]) is not None
 
     try:
         while not _STOP_REQUESTED:
@@ -2133,7 +2148,7 @@ def run_daemon(cfg: Dict[str, Any], verbose: bool = False) -> int:
                     dirty_since = now
                 last_change_at = now
 
-            is_ls_running = get_running_ls_info() is not None
+            is_ls_running = get_running_ls_info(use_local_rpc=sync_cfg["use_local_rpc"]) is not None
             app_just_closed = was_ls_running and not is_ls_running
             was_ls_running = is_ls_running
 
@@ -2192,7 +2207,7 @@ def print_status(cfg: Dict[str, Any], config_path: Path) -> int:
     if not isinstance(state, dict):
         state = {}
 
-    ls_info = get_running_ls_info()
+    ls_info = get_running_ls_info(use_local_rpc=cfg["sync"]["use_local_rpc"])
     busy_cids = get_busy_local_conversations(ls_info)
     local_catalog, _ = read_local_catalog(
         this_machine, origins, known_list, prefix_re, state.get("imported")
@@ -2215,14 +2230,17 @@ def print_status(cfg: Dict[str, Any], config_path: Path) -> int:
     print("=== agy-sync v%s Status ===" % VERSION)
     print("Config File      : %s" % config_path)
     print("Machine Role     : %s" % this_machine)
-    print(
-        "Language Server  : %s"
-        % (
-            "RUNNING (pid=%d, port=%d, busy=%d)" % (ls_info["pid"], ls_info["httpPort"], len(busy_cids))
-            if ls_info
-            else "STOPPED"
+    if not cfg["sync"]["use_local_rpc"]:
+        ls_status_str = "RPC DISABLED (filesystem-only mode, busy=%d)" % len(busy_cids)
+    elif ls_info:
+        ls_status_str = "RUNNING (pid=%s, addr=%s, busy=%d)" % (
+            ls_info["pid"] if ls_info.get("pid") is not None else "env",
+            ls_info["address"],
+            len(busy_cids),
         )
-    )
+    else:
+        ls_status_str = "STOPPED"
+    print("Language Server  : %s" % ls_status_str)
     print("Local Convos     : %d" % len(local_catalog))
     if not cfg["peers"]:
         print("Peers            : None configured")

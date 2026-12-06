@@ -28,7 +28,8 @@
     "max_self_rss_mb": 200,
     "sync_gemini_md": true,
     "sync_config_projects": true,
-    "remote_python": "python3"
+    "remote_python": "python3",
+    "use_local_rpc": true
   },
   "cold_backup": {
     "enabled": true,

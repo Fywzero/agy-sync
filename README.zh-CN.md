@@ -64,7 +64,7 @@ flowchart LR
 - **亚秒级事件驱动同步**：在 macOS 上通过 `select.kqueue()` 监听本地文件变化（`2s` 防抖 / `12s` 最长聚合），配合 SSH `ControlMaster`（`ControlPersist=600`）免握手直推对端 `inbox/`，并用 `poke.trigger` 瞬时唤醒对端导入。
 - **可选 24×7 常驻中继 Hub**：支持配置任意 Linux/SSH 主机作为离线中继（支持局域网优先 + Tailscale 回退），两台电脑无需同时开机即可自动接力；将 `hub` 设为 `null` 即可退化为纯点对点（P2P）直连模式。
 - **无弹窗实时侧边栏刷新**：严格按照“先写 `annotations/<cid>.pbtxt`（确保 `last_user_view_time >= last_modified_time`），再原子替换 `conversations/<cid>.db`”的顺序落盘，并在 `language_server` 运行时通知 `ConversationService/UpdateConversation` 刷新来源前缀。
-- **活跃会话保护队列（`pending/`）**：通过 `lsof` / `/proc/<pid>/fd` 与 `GetAllCascadeTrajectories` 识别当前正在打开的会话，自动暂存至 `~/.gemini/agy-sync/pending/`，待会话空闲或关闭 Antigravity 后自动落盘。
+- **活跃会话保护队列（`pending/`）**：通过 `lsof` / `/proc/<pid>/fd` 与官方 `product.v1.ConversationService/ListConversations` 接口识别正在运行或打开的会话，自动暂存至 `~/.gemini/agy-sync/pending/`，待会话空闲或关闭 Antigravity 后自动落盘。
 - **内存与解析安全防线**：
   - 线性复杂度 $O(N)$ 的 `extract_pbtxt_title_span()` 解析器，彻底杜绝引号/反斜杠指数级膨胀及正则灾难性回溯（ReDoS）。
   - `safe_read_small_text()` 强制限制元数据读取上限为 `256 KB`。
@@ -141,7 +141,7 @@ python3 ~/.gemini/agy-sync/agy_sync.py --status
 | `title_prefix_enabled` | `bool` | 是否为来自其他机器的对话自动加上 `[来源] ` 前缀，默认 `true`。 |
 | `peers` | `object[]` | 对端列表：`[{"name": "...", "ssh_targets": ["user@lan", "user@tailscale"]}]`，支持 0、1 或多个对端。 |
 | `hub` | `object \| null` | 可选 24×7 中继：`{"ssh_targets": [...], "remote_dir": "~/.gemini/agy-hub"}`；设为 `null` 即纯 P2P 模式。 |
-| `sync` | `object` | 同步参数（`debounce_sec`、`hub_poll_interval_sec`、`max_self_rss_mb`、`sync_gemini_md`、`sync_config_projects`、`remote_python`）。 |
+| `sync` | `object` | 同步参数（`debounce_sec`、`hub_poll_interval_sec`、`max_self_rss_mb`、`sync_gemini_md`、`sync_config_projects`、`remote_python`、`use_local_rpc`）。 |
 | `cold_backup` | `object` | 每日冷备份规则：`enabled`、`interval_sec`、固定路径 `target_dir`、本地磁盘匹配规则 `local_mount_rules` 与 NAS 挂载规则 `network_mount_rules`。 |
 | `seed_origins` | `object` | 可选历史对话归属映射 `{conversation_id: machine_name}`。 |
 
@@ -181,11 +181,15 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
 
 ---
 
-## 安全与官方合规说明
+## 安全与 Antigravity 使用合规说明
 
-- **严禁同步身份凭证**：`agy-sync` 绝不读取、拷贝或传输 `~/.gemini/oauth_creds.json`、登录令牌、Cookie 或任何 API Key；每台设备请各自通过 Antigravity 官方流程登录。
-- **零外部依赖与遥测**：完全基于 Python 标准库与你可控的 SSH / Tailscale 网络运行，不连接任何第三方服务器。
-- **开源隔离**：`.gitignore` 默认忽略 `config.json`、`local_state.json`、`origins.json`、日志及临时队列目录，避免误提交个人网络拓扑。
+`agy-sync` 严格定位于个人本地历史归档与私有设备间同步工具，不触碰任何官方使用红线：
+
+1. **严禁同步身份凭证**：绝不读取、拷贝或传输 `~/.gemini/oauth_creds.json`、Google 登录 Cookie、OAuth Token、`installation_id` 或任何 API Key；每台设备各自通过官方 Google OAuth 流程独立登录。
+2. **仅使用官方本地接口（支持纯文件系统模式）**：仅调用官方公开文档化的本地 `product.v1.ConversationService` 接口（`ListConversations`、`UpdateConversation`）；也可在 `config.json` 中设置 `"use_local_rpc": false` 切换为 100% 纯文件系统模式。
+3. **不干涉云端、配额与二进制文件**：零请求 Google 云端接口，绝不绕过或干预速率限制、配额策略，也不修改或逆向篡改 Antigravity 客户端二进制。
+4. **仅限单用户个人备份与私有同步**：仅用于单一用户通过自有 SSH / Tailscale 私有网络同步本人的本地对话记录与冷备份，绝不用于账号共享或凭证聚合。
+5. **零外部依赖与严格 Git 隔离**：纯 Python 标准库无遥测，`.gitignore` 默认忽略 `config.json`、`local_state.json`、`origins.json`、日志与临时队列。
 
 ---
 

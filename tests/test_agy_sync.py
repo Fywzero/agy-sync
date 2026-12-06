@@ -134,6 +134,25 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
             self.assertEqual(rows, [(1, "hello"), (2, "from_wal")])
             self.assertAlmostEqual(dst.stat().st_mtime, 1700000000.0, delta=1.0)
 
+    def test_no_undocumented_internal_rpcs_or_credential_sync(self):
+        script_src = (REPO_ROOT / "agy_sync.py").read_text(encoding="utf-8")
+        self.assertNotIn("exa.language_server_pb", script_src)
+        self.assertNotIn("GetAllCascadeTrajectories", script_src)
+        self.assertNotIn("oauth_creds", script_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_default = Path(td) / "cfg_default.json"
+            cfg_default.write_text(json.dumps({"machine_name": "HostA"}), encoding="utf-8")
+            self.assertTrue(agy_sync.load_config(cfg_default)["sync"]["use_local_rpc"])
+
+            cfg_no_rpc = Path(td) / "cfg_no_rpc.json"
+            cfg_no_rpc.write_text(
+                json.dumps({"machine_name": "HostA", "sync": {"use_local_rpc": False}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(agy_sync.load_config(cfg_no_rpc)["sync"]["use_local_rpc"])
+            self.assertIsNone(agy_sync.get_running_ls_info(use_local_rpc=False))
+
 
 if __name__ == "__main__":
     unittest.main()
