@@ -263,6 +263,27 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
             finally:
                 agy_sync.LOCAL_AGY = orig_local
 
+    def test_loop_guard_trips_and_clears_on_newer_version(self):
+        cid = "cccccccc-dddd-eeee-ffff-000000000001"
+        state = {}
+        v1 = {"steps": 100, "mtime": 1700000000.0}
+        v2 = {"steps": 101, "mtime": 1700000010.0}
+
+        # First 2 imports within 10m do not block
+        self.assertFalse(agy_sync.record_import_attempt(state, cid, v1, now=1000.0))
+        self.assertFalse(agy_sync.is_loop_guard_blocked(state, cid, v1, now=1010.0))
+        self.assertFalse(agy_sync.record_import_attempt(state, cid, v1, now=1050.0))
+        self.assertFalse(agy_sync.is_loop_guard_blocked(state, cid, v1, now=1060.0))
+
+        # 3rd identical import within 10m trips circuit breaker for 1h
+        self.assertTrue(agy_sync.record_import_attempt(state, cid, v1, now=1100.0))
+        self.assertTrue(agy_sync.is_loop_guard_blocked(state, cid, v1, now=1200.0))
+
+        # A genuinely newer version is NOT blocked by the stale version's cooldown
+        self.assertFalse(agy_sync.is_loop_guard_blocked(state, cid, v2, now=1200.0))
+        # Cooldown expires after 1 hour
+        self.assertFalse(agy_sync.is_loop_guard_blocked(state, cid, v1, now=5000.0))
+
 
 if __name__ == "__main__":
     unittest.main()

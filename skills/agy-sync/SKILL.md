@@ -15,9 +15,10 @@ Use this skill when the user asks to check, configure, trigger, debug, or manage
 
 ## Quick Operations
 
-### 1. Check live status & queues
+### 1. Check live status, health audit & queues
 ```bash
 python3 ~/.gemini/agy-sync/agy_sync.py --status
+python3 ~/.gemini/agy-sync/agy_sync.py --doctor
 tail -n 30 ~/.gemini/agy-sync/sync.log
 ```
 

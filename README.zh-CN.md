@@ -69,6 +69,7 @@ flowchart LR
   - 线性复杂度 $O(N)$ 的 `extract_pbtxt_title_span()` 解析器，彻底杜绝引号/反斜杠指数级膨胀及正则灾难性回溯（ReDoS）。
   - `safe_read_small_text()` 强制限制元数据读取上限为 `256 KB`。
   - 进程自检 RSS 内存熔断（默认 `200 MB` 上限自动重启保护，常态运行约 `~25 MB`）。
+  - **死循环熔断器（Loop Guard）**：同一个 `(cid, steps, mtime)` 版本若在 10 分钟内被重复导入 ≥ 3 次，自动对该版本熔断冷却 1 小时并记录 `LOOP_GUARD_TRIPPED` 告警，从物理上杜绝未知边界导致的无限拉取。
   - 纯 Python 3.9+ 标准库实现，零第三方依赖。
 
 ---
@@ -161,6 +162,7 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
   --include-running   包含当前正处于 RUNNING 状态的对话
   --backup-now        忽略 24 小时冷却，立即向已挂载的目标执行一次冷备份
   --status            查看本机、Language Server、对端连通性、Hub 与队列状态
+  --doctor            一键健康体检（检查守护进程 RSS、三端收敛、熔断器与近 10 分钟日志异常）
   --verbose           打印详细调试日志
   --version           输出版本号
 ```

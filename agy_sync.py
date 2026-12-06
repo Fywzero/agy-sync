@@ -100,6 +100,9 @@ DEFAULT_MAX_DEBOUNCE_WAIT_SEC = 12.0
 DEFAULT_HUB_POLL_INTERVAL_SEC = 45.0
 DEFAULT_COLD_BACKUP_INTERVAL_SEC = 86400.0
 DEFAULT_SLEEP_JUMP_THRESHOLD_SEC = 12.0
+LOOP_GUARD_WINDOW_SEC = 600.0
+LOOP_GUARD_MAX_HITS = 3
+LOOP_GUARD_COOLDOWN_SEC = 3600.0
 
 _STOP_REQUESTED = False
 
@@ -181,6 +184,71 @@ def check_memory_guard(max_self_rss_mb: int = DEFAULT_MAX_SELF_RSS_MB) -> bool:
     except Exception:
         pass
     return False
+
+
+def _meta_version_sig(meta: Dict[str, Any]) -> str:
+    return "%d:%d" % (int(meta.get("steps", 0)), int(float(meta.get("mtime", 0.0))))
+
+
+def is_loop_guard_blocked(
+    state: Optional[Dict[str, Any]],
+    cid: str,
+    meta: Dict[str, Any],
+    now: Optional[float] = None,
+) -> bool:
+    """Return True if this exact conversation version tripped the repeated-import circuit breaker."""
+    if not isinstance(state, dict):
+        return False
+    lg = state.get("loop_guard")
+    if not isinstance(lg, dict):
+        return False
+    entry = lg.get(cid)
+    if not isinstance(entry, dict):
+        return False
+    ts_now = time.time() if now is None else now
+    if entry.get("sig") == _meta_version_sig(meta) and float(entry.get("blocked_until", 0.0)) > ts_now:
+        return True
+    return False
+
+
+def record_import_attempt(
+    state: Optional[Dict[str, Any]],
+    cid: str,
+    meta: Dict[str, Any],
+    now: Optional[float] = None,
+) -> bool:
+    """Track repeated imports of identical (cid, steps, mtime); trip 1h cooldown after >=3 hits in 10m."""
+    if not isinstance(state, dict):
+        return False
+    ts_now = time.time() if now is None else now
+    lg = state.setdefault("loop_guard", {})
+    sig = _meta_version_sig(meta)
+    entry = lg.get(cid)
+    if not isinstance(entry, dict) or entry.get("sig") != sig:
+        entry = {"sig": sig, "hits": [], "blocked_until": 0.0}
+    hits = [float(t) for t in (entry.get("hits") or []) if (ts_now - float(t)) <= LOOP_GUARD_WINDOW_SEC]
+    hits.append(ts_now)
+    entry["hits"] = hits
+    tripped = False
+    if len(hits) >= LOOP_GUARD_MAX_HITS:
+        entry["blocked_until"] = round(ts_now + LOOP_GUARD_COOLDOWN_SEC, 3)
+        tripped = True
+        log(
+            "ERROR: LOOP_GUARD_TRIPPED for %s (sig=%s, %d imports in 10m); cooling down for 1h"
+            % (cid[:8], sig, len(hits)),
+            verbose=True,
+        )
+    lg[cid] = entry
+    # Prune stale entries older than 24h to keep local_state.json compact
+    for k in list(lg.keys()):
+        e = lg.get(k)
+        if not isinstance(e, dict):
+            lg.pop(k, None)
+            continue
+        last_hit = max([float(t) for t in (e.get("hits") or [])] + [0.0])
+        if float(e.get("blocked_until", 0.0)) < ts_now and (ts_now - last_hit) > 86400.0:
+            lg.pop(k, None)
+    return tripped
 
 
 # ---------------- Prototext Title Parsing (O(N), ReDoS-Free) ----------------
@@ -1189,6 +1257,7 @@ def drain_bundle_dir(
     title_prefix_enabled: bool,
     cleanup_consumed: bool,
     allow_defer: bool,
+    state: Optional[Dict[str, Any]] = None,
     verbose: bool = False,
 ) -> int:
     """Process any conversations sitting in inbox/ or pending/."""
@@ -1215,6 +1284,8 @@ def drain_bundle_dir(
             if cleanup_consumed:
                 _remove_bundle_cid_files(bundle_dir, cid)
             continue
+        if is_loop_guard_blocked(state, cid, meta):
+            continue
 
         res = import_conversation_bundle(
             bundle_dir,
@@ -1234,6 +1305,7 @@ def drain_bundle_dir(
             imported_count += 1
             local_catalog[cid] = meta
             imported_watermarks[cid] = [int(meta.get("steps", 0)), float(meta.get("mtime", 0.0))]
+            record_import_attempt(state, cid, meta)
             if cleanup_consumed:
                 _remove_bundle_cid_files(bundle_dir, cid)
         elif res == "deferred" and cleanup_consumed and bundle_dir != PENDING_DIR:
@@ -1289,6 +1361,7 @@ def pull_deltas_from_hub(
     title_prefix_enabled: bool,
     sync_gemini_md: bool = True,
     sync_config_projects: bool = True,
+    state: Optional[Dict[str, Any]] = None,
     verbose: bool = False,
 ) -> int:
     hub_convs = hub_manifest.get("conversations") or {}
@@ -1300,6 +1373,8 @@ def pull_deltas_from_hub(
         if not UUID_RE.match(str(cid)) or not isinstance(r_meta, dict):
             continue
         if not is_remote_newer(r_meta, local_catalog.get(cid)):
+            continue
+        if is_loop_guard_blocked(state, cid, r_meta):
             continue
         pend_meta_file = PENDING_DIR / "meta" / ("%s.json" % cid)
         if pend_meta_file.exists():
@@ -1398,6 +1473,7 @@ def pull_deltas_from_hub(
                 imported += 1
                 local_catalog[cid] = r_meta
                 imported_watermarks[cid] = [int(r_meta.get("steps", 0)), float(r_meta.get("mtime", 0.0))]
+                record_import_attempt(state, cid, r_meta)
 
     if imported > 0:
         log("Imported %d conversation(s) from Hub (%s)" % (imported, hub_host), verbose=verbose)
@@ -1967,6 +2043,7 @@ def run_sync_cycle(
             title_prefix_enabled=title_prefix_enabled,
             cleanup_consumed=True,
             allow_defer=False,
+            state=state,
             verbose=verbose,
         )
 
@@ -1985,6 +2062,7 @@ def run_sync_cycle(
             title_prefix_enabled=title_prefix_enabled,
             cleanup_consumed=True,
             allow_defer=True,
+            state=state,
             verbose=verbose,
         )
 
@@ -2014,6 +2092,7 @@ def run_sync_cycle(
                 title_prefix_enabled=title_prefix_enabled,
                 sync_gemini_md=sync_cfg["sync_gemini_md"],
                 sync_config_projects=sync_cfg["sync_config_projects"],
+                state=state,
                 verbose=verbose,
             )
 
@@ -2341,6 +2420,137 @@ def print_status(cfg: Dict[str, Any], config_path: Path) -> int:
     return 0
 
 
+def run_doctor(cfg: Dict[str, Any], config_path: Path) -> int:
+    """Run automated health & soak audit (daemon RSS, convergence, Loop Guard, recent log loops)."""
+    this_machine = cfg["machine_name"]
+    known_list = list(cfg["known_machines"])
+    known_set = set(known_list)
+    prefix_re = build_prefix_re(known_set)
+    origins = load_origins(cfg, known_set)
+    state = load_json(STATE_FILE, {})
+    if not isinstance(state, dict):
+        state = {}
+
+    issues = 0
+    warnings = 0
+
+    def report(level: str, title: str, detail: str) -> None:
+        nonlocal issues, warnings
+        if level == "FAIL":
+            issues += 1
+        elif level == "WARN":
+            warnings += 1
+        print("[%s] %-22s: %s" % (level, title, detail))
+
+    print("=== agy-sync v%s Doctor (%s) ===" % (VERSION, this_machine))
+
+    # 1. Daemon process & RSS
+    daemon_pid: Optional[int] = None
+    daemon_rss_mb: Optional[float] = None
+    try:
+        out = subprocess.check_output(["pgrep", "-f", "agy_sync.py --daemon"], text=True, stderr=subprocess.DEVNULL)
+        pids = [int(x) for x in out.split() if x.isdigit() and int(x) != os.getpid()]
+        if pids:
+            daemon_pid = pids[0]
+            ps_out = subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(daemon_pid)], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+            if ps_out.isdigit():
+                daemon_rss_mb = round(int(ps_out) / 1024.0, 1)
+    except Exception:
+        pass
+
+    if daemon_pid is None:
+        report("WARN", "Daemon Process", "Not currently running")
+    elif daemon_rss_mb is not None and daemon_rss_mb > max(80.0, float(cfg["sync"]["max_self_rss_mb"]) * 0.6):
+        report("WARN", "Daemon Process", "RUNNING (pid=%d, RSS=%.1f MB — elevated)" % (daemon_pid, daemon_rss_mb))
+    else:
+        report("PASS", "Daemon Process", "RUNNING (pid=%d, RSS=%s MB)" % (daemon_pid, daemon_rss_mb))
+
+    # 2. Local vs Hub convergence
+    local_catalog, _ = read_local_catalog(this_machine, origins, known_list, prefix_re, state.get("imported"))
+    hub_host, hub_remote_dir = _resolve_hub(cfg)
+    if cfg.get("hub"):
+        if hub_host:
+            hm, _ = fetch_hub_manifest(hub_host, hub_remote_dir)
+            hub_cnt = len(hm.get("conversations") or {})
+            diff = abs(len(local_catalog) - hub_cnt)
+            if diff == 0:
+                report("PASS", "Hub Convergence", "local=%d, hub=%d (%s)" % (len(local_catalog), hub_cnt, hub_host))
+            else:
+                report("WARN", "Hub Convergence", "local=%d, hub=%d (delta=%d)" % (len(local_catalog), hub_cnt, diff))
+        else:
+            report("WARN", "Hub Convergence", "Hub configured but currently UNREACHABLE")
+    else:
+        report("PASS", "Hub Convergence", "Disabled (P2P mode, local=%d)" % len(local_catalog))
+
+    # 3. Queues
+    pending_cnt = len(list((PENDING_DIR / "meta").glob("*.json"))) if (PENDING_DIR / "meta").exists() else 0
+    inbox_cnt = len(list((INBOX_DIR / "meta").glob("*.json"))) if (INBOX_DIR / "meta").exists() else 0
+    if inbox_cnt > 0 or pending_cnt > 5:
+        report("WARN", "Sync Queues", "inbox=%d, pending=%d" % (inbox_cnt, pending_cnt))
+    else:
+        report("PASS", "Sync Queues", "inbox=%d, pending=%d" % (inbox_cnt, pending_cnt))
+
+    # 4. Loop Guard state
+    now = time.time()
+    lg = state.get("loop_guard") if isinstance(state.get("loop_guard"), dict) else {}
+    active_blocks = [
+        cid[:8]
+        for cid, entry in lg.items()
+        if isinstance(entry, dict) and float(entry.get("blocked_until", 0.0)) > now
+    ]
+    if active_blocks:
+        report("FAIL", "Loop Guard", "Tripped for %d conversation(s): %s" % (len(active_blocks), ", ".join(active_blocks)))
+    else:
+        report("PASS", "Loop Guard", "No active circuit breakers")
+
+    # 5. Recent 10-minute log anomaly scan
+    log_file = SYNC_DIR / "sync.log"
+    recent_imports = 0
+    recent_loop_trips = 0
+    recent_errors = 0
+    if log_file.exists():
+        cutoff = datetime.now() - timedelta(minutes=10)
+        try:
+            lines = log_file.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]
+            for line in lines:
+                if len(line) >= 21 and line.startswith("[") and line[20] == "]":
+                    try:
+                        dt = datetime.strptime(line[1:20], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        continue
+                    if dt < cutoff:
+                        continue
+                    if "LOOP_GUARD_TRIPPED" in line:
+                        recent_loop_trips += 1
+                    elif "Imported " in line:
+                        recent_imports += 1
+                    elif "error:" in line.lower() or "ERROR:" in line:
+                        recent_errors += 1
+        except Exception:
+            pass
+
+    if recent_loop_trips > 0 or recent_imports >= 6:
+        report(
+            "FAIL",
+            "10m Log Activity",
+            "imports=%d, errors=%d, loop_trips=%d (possible sync loop!)"
+            % (recent_imports, recent_errors, recent_loop_trips),
+        )
+    elif recent_errors > 0:
+        report("WARN", "10m Log Activity", "imports=%d, errors=%d" % (recent_imports, recent_errors))
+    else:
+        report("PASS", "10m Log Activity", "imports=%d, errors=0, loop_trips=0" % recent_imports)
+
+    # 6. Cold backup
+    cold_target = detect_cold_backup_target(cfg)
+    report("PASS", "Cold Backup", str(cold_target) if cold_target else "Not mounted / disabled")
+
+    print("Summary: %d fail(s), %d warning(s)" % (issues, warnings))
+    return 1 if issues > 0 else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="agy-sync: Event-driven, SQLite-WAL-safe multi-device sync for Google Antigravity"
@@ -2372,6 +2582,7 @@ def main() -> int:
     )
     parser.add_argument("--local-only", action="store_true", help="Alias for --import-inbox")
     parser.add_argument("--status", action="store_true", help="Show live sync topology and queue status")
+    parser.add_argument("--doctor", action="store_true", help="Run health, convergence, and loop-detection audit")
     parser.add_argument("--verbose", action="store_true", help="Print detailed progress logs")
     parser.add_argument("--version", action="store_true", help="Show version and exit")
     args = parser.parse_args()
@@ -2393,6 +2604,8 @@ def main() -> int:
 
     if args.status:
         return print_status(cfg, config_path)
+    if args.doctor:
+        return run_doctor(cfg, config_path)
     if args.daemon:
         return run_daemon(cfg, verbose=args.verbose)
     if args.import_inbox or args.local_only:

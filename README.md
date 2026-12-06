@@ -69,6 +69,7 @@ flowchart LR
   - Linear $O(N)$ `extract_pbtxt_title_span()` parser prevents backslash/quote doubling and catastrophic regex backtracking.
   - `safe_read_small_text()` caps metadata reads at `256 KB`.
   - Self-RSS memory guard recycles the daemon cleanly if memory ever exceeds `max_self_rss_mb` (default `200 MB`; idle RSS is typically `~25 MB`).
+  - **Loop Guard circuit breaker**: If an identical `(cid, steps, mtime)` is ever re-imported ≥ 3 times within 10 minutes, automatically cools down that exact version for 1 hour to prevent runaway bandwidth/disk loops.
   - Zero external Python dependencies (pure Python 3.9+ standard library).
 
 ---
@@ -161,6 +162,7 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
   --include-running   Include conversations currently in CASCADE_RUN_STATUS_RUNNING
   --backup-now        Trigger an immediate cold backup if a target volume/share is mounted
   --status            Print live topology, Language Server status, peer reachability, and queues
+  --doctor            Run automated health, Hub convergence, Loop Guard, and 10m log anomaly audit
   --verbose           Print detailed operational logs
   --version           Show version and exit
 ```
