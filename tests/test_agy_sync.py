@@ -315,6 +315,34 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
             finally:
                 agy_sync.CONFLICT_BACKUP_DIR = orig_cb_dir
 
+    def test_rsync_brain_excludes_top_level_system_generated_messages(self):
+        """Regression test: macOS openrsync must NOT sync .system_generated/messages/ (prevents re-queued messages)."""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src_brain"
+            dst = Path(td) / "dst_brain"
+            (src / ".system_generated" / "messages").mkdir(parents=True)
+            (src / ".system_generated" / "steps").mkdir(parents=True)
+            (src / ".system_generated" / "logs").mkdir(parents=True)
+            (src / ".system_generated" / "messages" / "queued.json").write_text('{"id":"1"}', encoding="utf-8")
+            (src / ".system_generated" / "messages" / "read.json").write_text('{}', encoding="utf-8")
+            (src / ".system_generated" / "steps" / "step1.json").write_text('{}', encoding="utf-8")
+            (src / ".system_generated" / "logs" / "transcript.jsonl").write_text('ok\n', encoding="utf-8")
+            (src / ".system_generated" / "logs" / "transcript_full.jsonl").write_text('big\n', encoding="utf-8")
+            (src / "plan.md").write_text("# Plan\n", encoding="utf-8")
+
+            ok = agy_sync.run_rsync(
+                "%s/" % str(src),
+                "%s/" % str(dst),
+                excludes=agy_sync.BRAIN_EXCLUDES,
+                update=True,
+            )
+            self.assertTrue(ok)
+            self.assertTrue((dst / "plan.md").exists())
+            self.assertTrue((dst / ".system_generated" / "logs" / "transcript.jsonl").exists())
+            self.assertFalse((dst / ".system_generated" / "messages").exists())
+            self.assertFalse((dst / ".system_generated" / "steps").exists())
+            self.assertFalse((dst / ".system_generated" / "logs" / "transcript_full.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

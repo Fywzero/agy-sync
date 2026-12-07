@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 
 HOME = Path.home()
 GEMINI_DIR = HOME / ".gemini"
@@ -68,16 +68,27 @@ BRAIN_EXCLUDES = [
     "scratch/**",
     "**/scratch/",
     "**/scratch/**",
+    ".system_generated/steps/",
+    ".system_generated/steps/**",
     "**/.system_generated/steps/",
     "**/.system_generated/steps/**",
+    ".system_generated/tasks/",
+    ".system_generated/tasks/**",
     "**/.system_generated/tasks/",
     "**/.system_generated/tasks/**",
+    ".system_generated/messages/",
+    ".system_generated/messages/**",
     "**/.system_generated/messages/",
     "**/.system_generated/messages/**",
+    ".system_generated/subagents/",
+    ".system_generated/subagents/**",
     "**/.system_generated/subagents/",
     "**/.system_generated/subagents/**",
+    ".system_generated/logs/chunks/",
+    ".system_generated/logs/chunks/**",
     "**/.system_generated/logs/chunks/",
     "**/.system_generated/logs/chunks/**",
+    ".system_generated/logs/transcript_full.jsonl",
     "**/transcript_full.jsonl",
 ]
 
@@ -1428,7 +1439,18 @@ def drain_bundle_dir(
         if res == "imported":
             imported_count += 1
             local_catalog[cid] = meta
-            imported_watermarks[cid] = [int(meta.get("steps", 0)), float(meta.get("mtime", 0.0))]
+            wm_val = [int(meta.get("steps", 0)), float(meta.get("mtime", 0.0))]
+            imported_watermarks[cid] = wm_val
+            # Advance peer watermarks to prevent echoing an imported conversation right back
+            if isinstance(state, dict):
+                peers_wm = state.setdefault("peers", {})
+                if isinstance(peers_wm, dict):
+                    for pw_dict in peers_wm.values():
+                        if isinstance(pw_dict, dict):
+                            cur_pw = pw_dict.get(cid)
+                            cur_meta = {"steps": cur_pw[0], "mtime": cur_pw[1]} if isinstance(cur_pw, list) and len(cur_pw) >= 2 else None
+                            if is_remote_newer(meta, cur_meta):
+                                pw_dict[cid] = list(wm_val)
             record_import_attempt(state, cid, meta)
             if cleanup_consumed:
                 _remove_bundle_cid_files(bundle_dir, cid)
@@ -1596,7 +1618,17 @@ def pull_deltas_from_hub(
             if res == "imported":
                 imported += 1
                 local_catalog[cid] = r_meta
-                imported_watermarks[cid] = [int(r_meta.get("steps", 0)), float(r_meta.get("mtime", 0.0))]
+                wm_val = [int(r_meta.get("steps", 0)), float(r_meta.get("mtime", 0.0))]
+                imported_watermarks[cid] = wm_val
+                if isinstance(state, dict):
+                    peers_wm = state.setdefault("peers", {})
+                    if isinstance(peers_wm, dict):
+                        for pw_dict in peers_wm.values():
+                            if isinstance(pw_dict, dict):
+                                cur_pw = pw_dict.get(cid)
+                                cur_meta = {"steps": cur_pw[0], "mtime": cur_pw[1]} if isinstance(cur_pw, list) and len(cur_pw) >= 2 else None
+                                if is_remote_newer(r_meta, cur_meta):
+                                    pw_dict[cid] = list(wm_val)
                 record_import_attempt(state, cid, r_meta)
 
     if imported > 0:
