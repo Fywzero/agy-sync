@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 HOME = Path.home()
 GEMINI_DIR = HOME / ".gemini"
@@ -46,6 +46,7 @@ LOCAL_CFG_PROJECTS = GEMINI_DIR / "config" / "projects"
 SYNC_DIR = GEMINI_DIR / "agy-sync"
 INBOX_DIR = SYNC_DIR / "inbox"
 PENDING_DIR = SYNC_DIR / "pending"
+CONFLICT_BACKUP_DIR = SYNC_DIR / "conflict-backups"
 DAEMON_LOCK_PATH = SYNC_DIR / "daemon.lock"
 SYNC_LOCK_PATH = SYNC_DIR / "sync.lock"
 POKE_FILE = SYNC_DIR / "poke.trigger"
@@ -100,6 +101,8 @@ DEFAULT_MAX_DEBOUNCE_WAIT_SEC = 12.0
 DEFAULT_HUB_POLL_INTERVAL_SEC = 45.0
 DEFAULT_COLD_BACKUP_INTERVAL_SEC = 86400.0
 DEFAULT_SLEEP_JUMP_THRESHOLD_SEC = 12.0
+DEFAULT_IDLE_REFRESH_SEC = 300.0
+CONFLICT_BACKUP_RETENTION_SEC = 7 * 86400.0
 LOOP_GUARD_WINDOW_SEC = 600.0
 LOOP_GUARD_MAX_HITS = 3
 LOOP_GUARD_COOLDOWN_SEC = 3600.0
@@ -406,6 +409,9 @@ def load_config(config_path: Path) -> Dict[str, Any]:
         "sync_config_projects": bool(raw_sync.get("sync_config_projects", True)),
         "remote_python": str(raw_sync.get("remote_python") or "python3").strip(),
         "use_local_rpc": bool(raw_sync.get("use_local_rpc", True)),
+        "pending_strategy": str(raw_sync.get("pending_strategy") or "notify").strip(),
+        "idle_refresh_sec": float(raw_sync.get("idle_refresh_sec", DEFAULT_IDLE_REFRESH_SEC)),
+        "conflict_backup_enabled": bool(raw_sync.get("conflict_backup_enabled", True)),
     }
 
     raw_cb = raw.get("cold_backup") if isinstance(raw.get("cold_backup"), dict) else {}
@@ -507,6 +513,9 @@ def run_init_wizard(args: argparse.Namespace, config_path: Path) -> int:
             "sync_config_projects": True,
             "remote_python": "python3",
             "use_local_rpc": True,
+            "pending_strategy": "notify",
+            "idle_refresh_sec": int(DEFAULT_IDLE_REFRESH_SEC),
+            "conflict_backup_enabled": True,
         },
         "cold_backup": {
             "enabled": bool(backup_dir),
@@ -773,11 +782,11 @@ def ls_rpc_post(
 
 
 def get_busy_local_conversations(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
-    """Identify conversations actively being written or currently running via ConversationService.
+    """Identify conversations open in language_server FDs, recently written, or actively running.
 
-    Deliberately does NOT block on idle cached SQLite file descriptors in language_server,
-    because Antigravity keeps clicked conversation FDs open indefinitely; atomic os.replace()
-    safely swaps idle conversations in place without requiring an Antigravity restart.
+    Protecting open language_server FDs prevents replacing a SQLite inode underneath a running
+    language_server that remains pinned to the unlinked old inode in RAM. Deferred updates are
+    safely staged in pending/ and applied via --apply-pending or idle_auto_refresh.
     """
     busy: Set[str] = set()
     convs_dir = LOCAL_AGY / "conversations"
@@ -805,7 +814,52 @@ def get_busy_local_conversations(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
     if not ls_info:
         return busy
 
-    # 2. Check actively running conversations via official ConversationService/ListConversations
+    # 2. Protect open file descriptors held by local language_server (macOS lsof / Linux /proc/<pid>/fd)
+    if ls_info.get("pid"):
+        prefix = str(convs_dir) + "/"
+        pid_str = str(ls_info["pid"])
+        proc_fd_dir = Path("/proc/%s/fd" % pid_str)
+        if proc_fd_dir.exists():
+            try:
+                for fd_entry in proc_fd_dir.iterdir():
+                    try:
+                        target = os.readlink(str(fd_entry))
+                    except OSError:
+                        continue
+                    if target.startswith(prefix):
+                        fname = target[len(prefix) :]
+                        for suffix in (".db-wal", ".db-shm", ".db"):
+                            if fname.endswith(suffix):
+                                cid = fname[: -len(suffix)]
+                                if UUID_RE.match(cid):
+                                    busy.add(cid)
+                                break
+            except OSError:
+                pass
+        else:
+            lsof_bin = shutil.which("lsof") or (
+                "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None
+            )
+            if lsof_bin:
+                try:
+                    out = subprocess.check_output(
+                        [lsof_bin, "-Fn", "-p", pid_str],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    for line in out.splitlines():
+                        if line.startswith("n" + prefix):
+                            fname = line[1 + len(prefix) :]
+                            for suffix in (".db-wal", ".db-shm", ".db"):
+                                if fname.endswith(suffix):
+                                    cid = fname[: -len(suffix)]
+                                    if UUID_RE.match(cid):
+                                        busy.add(cid)
+                                    break
+                except Exception:
+                    pass
+
+    # 3. Check actively running conversations via official ConversationService/ListConversations
     resp = ls_rpc_post(
         ls_info,
         "/product.v1.ConversationService/ListConversations",
@@ -822,6 +876,101 @@ def get_busy_local_conversations(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
                 busy.add(cid)
 
     return busy
+
+
+def get_running_conversation_ids(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
+    """Return ONLY conversations currently in RUN_STATE_RUNNING or RUN_STATE_CANCELLING."""
+    running: Set[str] = set()
+    if not ls_info:
+        return running
+    resp = ls_rpc_post(
+        ls_info,
+        "/product.v1.ConversationService/ListConversations",
+        {"pageSize": 100, "includeArchived": False},
+        timeout=2.0,
+    )
+    if isinstance(resp, dict):
+        for conv in resp.get("conversations") or []:
+            if not isinstance(conv, dict):
+                continue
+            cid = str(conv.get("id") or "")
+            run_state = str((conv.get("state") or {}).get("runState") or "")
+            if UUID_RE.match(cid) and run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+                running.add(cid)
+    return running
+
+
+def get_system_idle_seconds() -> Optional[float]:
+    """Return hardware keyboard/mouse idle seconds on macOS (IOHIDSystem) or Linux (xprintidle)."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["/usr/sbin/ioreg", "-c", "IOHIDSystem"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+            if m:
+                return int(m.group(1)) / 1_000_000_000.0
+        except Exception:
+            return None
+    else:
+        xidle = shutil.which("xprintidle")
+        if xidle:
+            try:
+                out = subprocess.check_output([xidle], text=True, stderr=subprocess.DEVNULL, timeout=3).strip()
+                if out.isdigit():
+                    return int(out) / 1000.0
+            except Exception:
+                return None
+    return None
+
+
+def send_desktop_notification(title: str, message: str) -> None:
+    """Send a lightweight, non-blocking OS desktop notification."""
+    if sys.platform == "darwin":
+        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+        try:
+            subprocess.run(
+                ["/usr/bin/osascript", "-e", 'display notification "%s" with title "%s"' % (safe_msg, safe_title)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception:
+            pass
+    else:
+        ns = shutil.which("notify-send")
+        if ns:
+            try:
+                subprocess.run([ns, title, message], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            except Exception:
+                pass
+
+
+def backup_before_overwrite(dst_db: Path, cid: str) -> Optional[Path]:
+    """Archive displaced local DB into conflict-backups/ and prune backups older than 7 days."""
+    if not dst_db.exists():
+        return None
+    try:
+        if dst_db.stat().st_size <= 0:
+            return None
+        CONFLICT_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = CONFLICT_BACKUP_DIR / ("%s_%s.db" % (cid, stamp))
+        shutil.copy2(str(dst_db), str(backup_path))
+        cutoff = time.time() - CONFLICT_BACKUP_RETENTION_SEC
+        for old in CONFLICT_BACKUP_DIR.glob("*.db"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+        return backup_path
+    except Exception:
+        return None
 
 
 def notify_ls_title_update(ls_info: Optional[Dict[str, Any]], cid: str, title: str) -> None:
@@ -1158,6 +1307,12 @@ def import_conversation_bundle(
         dst_db = local_convs / ("%s.db" % cid)
         target_mtime = base_mtime
         if dst_db.exists():
+            # Preserve displaced local DB in conflict-backups/ if it differs in size (divergence guard)
+            try:
+                if dst_db.stat().st_size != src_db.stat().st_size:
+                    backup_before_overwrite(dst_db, cid)
+            except OSError:
+                pass
             cur_st_mtime = dst_db.stat().st_mtime
             if target_mtime <= cur_st_mtime:
                 target_mtime = cur_st_mtime + 1.0
@@ -2215,6 +2370,8 @@ def run_daemon(cfg: Dict[str, Any], verbose: bool = False) -> int:
     last_change_at: Optional[float] = None
     last_hub_poll = time.time()
     last_wall = time.time()
+    last_pending_notify = 0.0
+    last_auto_refresh = 0.0
     was_ls_running = get_running_ls_info(use_local_rpc=sync_cfg["use_local_rpc"]) is not None
 
     try:
@@ -2300,6 +2457,46 @@ def run_daemon(cfg: Dict[str, Any], verbose: bool = False) -> int:
                     log("Sync cycle error: %s" % exc, verbose=True)
                 last_fp = _local_db_fingerprint()
 
+                # Handle any pending cached-tab updates according to configured pending_strategy
+                pending_cnt = (
+                    len(list((PENDING_DIR / "meta").glob("*.json")))
+                    if (PENDING_DIR / "meta").exists()
+                    else 0
+                )
+                if pending_cnt > 0:
+                    strategy = sync_cfg.get("pending_strategy", "notify")
+                    idle_thresh = float(sync_cfg.get("idle_refresh_sec", DEFAULT_IDLE_REFRESH_SEC))
+                    ls_now = get_running_ls_info(use_local_rpc=sync_cfg["use_local_rpc"])
+                    running_ids = get_running_conversation_ids(ls_now)
+                    now_p = time.time()
+                    did_refresh = False
+                    if (
+                        strategy == "idle_auto_refresh"
+                        and not running_ids
+                        and (now_p - last_auto_refresh) >= 600.0
+                    ):
+                        idle_sec = get_system_idle_seconds()
+                        if idle_sec is not None and idle_sec >= idle_thresh:
+                            log(
+                                "Idle auto-refresh triggered (idle=%.0fs >= %.0fs, pending=%d, running=0)"
+                                % (idle_sec, idle_thresh, pending_cnt),
+                                verbose=True,
+                            )
+                            last_auto_refresh = now_p
+                            run_apply_pending_worker(cfg, wait_before_quit=0.0, force=False, verbose=verbose)
+                            did_refresh = True
+                    if (
+                        not did_refresh
+                        and strategy in ("notify", "idle_auto_refresh")
+                        and (now_p - last_pending_notify) >= 300.0
+                    ):
+                        last_pending_notify = now_p
+                        send_desktop_notification(
+                            "agy-sync",
+                            "%d updated conversation(s) ready — type /sync-apply in Antigravity or run agy_sync.py --apply-pending"
+                            % pending_cnt,
+                        )
+
             if check_memory_guard(max_rss_mb):
                 break
     finally:
@@ -2376,7 +2573,7 @@ def print_status(cfg: Dict[str, Any], config_path: Path) -> int:
         print("Relay Hub        : %s (%d convos)" % (hub_host if hub_host else "UNREACHABLE", hub_cnt))
     else:
         print("Relay Hub        : Disabled (P2P mode)")
-    print("Queues           : inbox=%d, pending=%d" % (inbox_cnt, pending_cnt))
+    print("Queues           : inbox=%d, pending=%d (strategy=%s)" % (inbox_cnt, pending_cnt, cfg["sync"]["pending_strategy"]))
     print("Cold Backup Dest : %s" % (str(cold_target) if cold_target else "Not mounted / disabled"))
     print(
         "Last Sync        : %s"
@@ -2520,6 +2717,114 @@ def run_doctor(cfg: Dict[str, Any], config_path: Path) -> int:
     return 1 if issues > 0 else 0
 
 
+# ---------------- Graceful Pending Apply & Reload ----------------
+
+
+def run_apply_pending_worker(
+    cfg: Dict[str, Any],
+    wait_before_quit: float = 1.5,
+    force: bool = False,
+    verbose: bool = False,
+) -> int:
+    """Gracefully quit Antigravity, flush pending/ safely, and relaunch Antigravity in background."""
+    if wait_before_quit > 0:
+        time.sleep(wait_before_quit)
+
+    pending_cnt = (
+        len(list((PENDING_DIR / "meta").glob("*.json"))) if (PENDING_DIR / "meta").exists() else 0
+    )
+    if pending_cnt == 0 and not force:
+        log("No pending conversations to apply.", verbose=True)
+        return 0
+
+    ls_info = get_running_ls_info(use_local_rpc=cfg["sync"]["use_local_rpc"])
+    # Wait up to 12s for any just-triggered /sync-apply agent turn to become IDLE before quitting
+    wait_idle_deadline = time.time() + 12.0
+    running_ids = get_running_conversation_ids(ls_info)
+    while running_ids and not force and time.time() < wait_idle_deadline:
+        time.sleep(1.0)
+        ls_info = get_running_ls_info(use_local_rpc=cfg["sync"]["use_local_rpc"])
+        running_ids = get_running_conversation_ids(ls_info)
+
+    if running_ids and not force:
+        log(
+            "Aborting graceful reload: %d conversation(s) still RUNNING (%s)"
+            % (len(running_ids), ",".join(c[:8] for c in sorted(running_ids))),
+            verbose=True,
+        )
+        return 1
+
+    was_running = ls_info is not None
+    if was_running and sys.platform == "darwin":
+        log("Gracefully quitting Antigravity to apply %d pending conversation(s)..." % pending_cnt, verbose=True)
+        try:
+            subprocess.run(
+                ["/usr/bin/osascript", "-e", 'tell application "Antigravity" to quit'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+        except Exception:
+            pass
+        deadline = time.time() + 18.0
+        while time.time() < deadline:
+            if get_running_ls_info(use_local_rpc=cfg["sync"]["use_local_rpc"]) is None:
+                break
+            time.sleep(0.5)
+
+    # Flush pending/ & inbox/ now that language_server has released all open FDs
+    run_sync_cycle(cfg, inbox_only=True, verbose=verbose)
+    log("Flushed pending queue; syncing remaining deltas.", verbose=True)
+
+    if was_running and sys.platform == "darwin":
+        try:
+            subprocess.run(
+                ["/usr/bin/open", "-g", "-a", "Antigravity"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            log("Relaunched Antigravity in background.", verbose=True)
+        except Exception as exc:
+            log("WARNING: Failed to relaunch Antigravity: %s" % exc, verbose=True)
+    return 0
+
+
+def trigger_apply_pending(cfg: Dict[str, Any], config_path: Path, force: bool = False) -> int:
+    """Spawn a detached helper so --apply-pending can be safely triggered from inside Antigravity (/sync-apply)."""
+    pending_cnt = (
+        len(list((PENDING_DIR / "meta").glob("*.json"))) if (PENDING_DIR / "meta").exists() else 0
+    )
+    if pending_cnt == 0 and not force:
+        print("No pending conversations queued. Running immediate sync check...")
+        return run_sync_cycle(cfg, inbox_only=False, verbose=True)
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--apply-pending-worker",
+        "--config",
+        str(config_path),
+    ]
+    if force:
+        cmd.append("--force")
+    log_path = SYNC_DIR / "sync.log"
+    SYNC_DIR.mkdir(parents=True, exist_ok=True)
+    with open(str(log_path), "a", encoding="utf-8") as lf:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=lf,
+            start_new_session=True,
+        )
+    print(
+        "Scheduled graceful Antigravity reload to apply %d pending conversation(s) in ~2 seconds."
+        % pending_cnt
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="agy-sync: Event-driven, SQLite-WAL-safe multi-device sync for Google Antigravity"
@@ -2552,6 +2857,16 @@ def main() -> int:
     parser.add_argument("--local-only", action="store_true", help="Alias for --import-inbox")
     parser.add_argument("--status", action="store_true", help="Show live sync topology and queue status")
     parser.add_argument("--doctor", action="store_true", help="Run health, convergence, and loop-detection audit")
+    parser.add_argument(
+        "--apply-pending",
+        action="store_true",
+        help="Gracefully reload Antigravity to flush pending/ cached-tab updates",
+    )
+    parser.add_argument(
+        "--apply-pending-worker",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--verbose", action="store_true", help="Print detailed progress logs")
     parser.add_argument("--version", action="store_true", help="Show version and exit")
     args = parser.parse_args()
@@ -2575,6 +2890,10 @@ def main() -> int:
         return print_status(cfg, config_path)
     if args.doctor:
         return run_doctor(cfg, config_path)
+    if args.apply_pending:
+        return trigger_apply_pending(cfg, config_path, force=args.force)
+    if args.apply_pending_worker:
+        return run_apply_pending_worker(cfg, wait_before_quit=1.5, force=args.force, verbose=args.verbose)
     if args.daemon:
         return run_daemon(cfg, verbose=args.verbose)
     if args.import_inbox or args.local_only:

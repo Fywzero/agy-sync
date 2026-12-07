@@ -64,7 +64,11 @@ flowchart LR
 - **Sub-Second Live Push**: Uses macOS `select.kqueue()` (with `2s` debounce and `12s` ceiling) plus SSH `ControlMaster` connection reuse (`ControlPersist=600`) to push only changed conversations directly to reachable peers' `inbox/` and wake them via `poke.trigger`.
 - **Optional 24×7 Relay Hub**: Supports an always-on Linux/SSH node (with LAN-first / Tailscale fallback targets) so you can shut down or close the lid on one machine and still catch up automatically on the other (`hub: null` disables Hub for pure P2P).
 - **Popup-Free Live Sidebar Refresh**: Always updates `annotations/<cid>.pbtxt` (`last_user_view_time >= last_modified_time`) *before* atomically replacing `conversations/<cid>.db` and notifies the running `ConversationService/UpdateConversation` endpoint when live.
-- **Active-Conversation Protection (`pending/`)**: Checks recent WAL/DB write activity and the official `product.v1.ConversationService/ListConversations` run state (`RUNNING`/`CANCELLING`) so actively running conversations defer to `~/.gemini/agy-sync/pending/`, while idle conversations swap atomically in place without requiring an Antigravity restart.
+- **Active-Conversation & Cached-FD Protection (`pending/`)**: Protects both actively running turns (`ConversationService/ListConversations`) and open SQLite file descriptors (`lsof` / `/proc/<pid>/fd`) held in `language_server` RAM so unlinked-inode write hazards never occur. New/uncached conversations appear live in 1–2 seconds without restart; cached old tabs stage safely in `pending/` and support three strategies (`pending_strategy`):
+  - `"notify"` *(default — ideal for side-by-side desks)*: sends a lightweight OS notification; run `/sync-apply` in Antigravity or `--apply-pending` to reload cleanly with one click.
+  - `"idle_auto_refresh"` *(ideal for Home + Office 24×7 setups)*: when hardware keyboard/mouse idle time exceeds `idle_refresh_sec` (default `300s`) and zero tasks are running, silently reloads Antigravity in the background so your machine is 100% up-to-date before you sit down.
+  - `"manual"`: stages silently until you restart Antigravity or run `/sync-apply`.
+- **Automatic Conflict Backups**: Before replacing any existing local `.db` whose size differs, automatically archives the displaced copy into `~/.gemini/agy-sync/conflict-backups/` (7-day retention) so divergent edits are never silently lost.
 - **Safety & Anti-ReDoS Guards**:
   - Linear $O(N)$ `extract_pbtxt_title_span()` parser prevents backslash/quote doubling and catastrophic regex backtracking.
   - `safe_read_small_text()` caps metadata reads at `256 KB`.
@@ -163,6 +167,7 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
   --backup-now        Trigger an immediate cold backup if a target volume/share is mounted
   --status            Print live topology, Language Server status, peer reachability, and queues
   --doctor            Run automated health, Hub convergence, Loop Guard, and 10m log anomaly audit
+  --apply-pending     Gracefully reload Antigravity to flush staged pending/ cached-tab updates
   --verbose           Print detailed operational logs
   --version           Show version and exit
 ```
@@ -177,9 +182,13 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
 
 ---
 
-## Antigravity Plugin Integration
+## Antigravity Plugin & Slash Commands (`/sync`, `/sync-apply`)
 
-If installed with `--with-plugin` (or copied into `~/.gemini/config/plugins/agy-sync/`), Antigravity discovers the `AGY Sync` plugin (`plugin.json` + `skills/agy-sync/SKILL.md`), allowing your agent to inspect `--status`, flush `pending/`, or trigger `--once` / `--backup-now` directly from chat.
+If installed with `--with-plugin` (or copied into `~/.gemini/config/plugins/agy-sync/`), Antigravity loads the `AGY Sync` plugin and exposes native `/` slash commands directly in the chat input menu:
+
+- **`/sync`** — Click once to trigger an immediate bidirectional delta sync and display live `--doctor` convergence status.
+- **`/sync-apply`** — Click once to smoothly reload Antigravity and flush any `pending/` cached-tab updates without touching the terminal.
+- **`/agy-sync`** — Full management skill (setup, `--status`, `--backup-now`, troubleshooting).
 
 ---
 

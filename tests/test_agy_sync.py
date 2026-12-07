@@ -284,6 +284,37 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
         # Cooldown expires after 1 hour
         self.assertFalse(agy_sync.is_loop_guard_blocked(state, cid, v1, now=5000.0))
 
+    def test_conflict_backup_and_pending_strategy_config(self):
+        cid = "dddddddd-eeee-ffff-0000-111111111111"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "machine_name": "Studio",
+                        "sync": {"pending_strategy": "idle_auto_refresh", "idle_refresh_sec": 180},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = agy_sync.load_config(cfg_path)
+            self.assertEqual(cfg["sync"]["pending_strategy"], "idle_auto_refresh")
+            self.assertEqual(cfg["sync"]["idle_refresh_sec"], 180.0)
+            self.assertTrue(cfg["sync"]["conflict_backup_enabled"])
+
+            db_file = root / ("%s.db" % cid)
+            db_file.write_bytes(b"old-local-branch-data")
+            orig_cb_dir = agy_sync.CONFLICT_BACKUP_DIR
+            try:
+                agy_sync.CONFLICT_BACKUP_DIR = root / "conflict-backups"
+                bk = agy_sync.backup_before_overwrite(db_file, cid)
+                self.assertIsNotNone(bk)
+                self.assertTrue(bk.exists())
+                self.assertEqual(bk.read_bytes(), b"old-local-branch-data")
+            finally:
+                agy_sync.CONFLICT_BACKUP_DIR = orig_cb_dir
+
 
 if __name__ == "__main__":
     unittest.main()

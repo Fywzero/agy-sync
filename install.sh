@@ -82,10 +82,12 @@ else
 fi
 
 if [[ "$WITH_PLUGIN" -eq 1 ]]; then
-  mkdir -p "$PLUGIN_DIR/skills/agy-sync"
+  mkdir -p "$PLUGIN_DIR/skills/agy-sync" "$PLUGIN_DIR/skills/sync" "$PLUGIN_DIR/skills/sync-apply"
   cp "$SCRIPT_DIR/plugin.json" "$PLUGIN_DIR/plugin.json"
   cp "$SCRIPT_DIR/skills/agy-sync/SKILL.md" "$PLUGIN_DIR/skills/agy-sync/SKILL.md"
-  echo "Installed Antigravity Plugin to $PLUGIN_DIR"
+  cp "$SCRIPT_DIR/skills/sync/SKILL.md" "$PLUGIN_DIR/skills/sync/SKILL.md"
+  cp "$SCRIPT_DIR/skills/sync-apply/SKILL.md" "$PLUGIN_DIR/skills/sync-apply/SKILL.md"
+  echo "Installed Antigravity Plugin (with /sync, /sync-apply, /agy-sync slash commands) to $PLUGIN_DIR"
 fi
 
 if [[ "$OS_NAME" == "Darwin" ]]; then

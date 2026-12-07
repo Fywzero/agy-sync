@@ -29,7 +29,10 @@
     "sync_gemini_md": true,
     "sync_config_projects": true,
     "remote_python": "python3",
-    "use_local_rpc": true
+    "use_local_rpc": true,
+    "pending_strategy": "notify",
+    "idle_refresh_sec": 300,
+    "conflict_backup_enabled": true
   },
   "cold_backup": {
     "enabled": true,

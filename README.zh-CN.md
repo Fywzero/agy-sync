@@ -64,7 +64,11 @@ flowchart LR
 - **亚秒级事件驱动同步**：在 macOS 上通过 `select.kqueue()` 监听本地文件变化（`2s` 防抖 / `12s` 最长聚合），配合 SSH `ControlMaster`（`ControlPersist=600`）免握手直推对端 `inbox/`，并用 `poke.trigger` 瞬时唤醒对端导入。
 - **可选 24×7 常驻中继 Hub**：支持配置任意 Linux/SSH 主机作为离线中继（支持局域网优先 + Tailscale 回退），两台电脑无需同时开机即可自动接力；将 `hub` 设为 `null` 即可退化为纯点对点（P2P）直连模式。
 - **无弹窗实时侧边栏刷新**：严格按照“先写 `annotations/<cid>.pbtxt`（确保 `last_user_view_time >= last_modified_time`），再原子替换 `conversations/<cid>.db`”的顺序落盘，并在 `language_server` 运行时通知 `ConversationService/UpdateConversation` 刷新来源前缀。
-- **活跃会话保护队列（`pending/`）**：通过近期 WAL 写入检测与官方 `product.v1.ConversationService/ListConversations` 运行态（`RUNNING`/`CANCELLING`）精准保护正在运行的对话；空闲对话即使曾被点击过，也会通过原子替换（`os.replace`）直接无感更新，**无需重启 Antigravity**。
+- **活跃会话与内存句柄保护（`pending/` 三策略）**：同时保护运行中会话（官方 `ConversationService/ListConversations`）与已被 `language_server` 锁进内存的 SQLite 句柄（`lsof` / `/proc/<pid>/fd`），彻底杜绝旧 inode 写黑洞。新对话与未点开过的历史对话 **1~2 秒实时热出现、无需重启**；已缓存老对话安全暂存至 `pending/`，支持三种可配策略（`pending_strategy`）：
+  - `"notify"` *（开源默认，适合双机并排桌面）*：发系统轻量提醒，绝不打断工作；需要时在聊天框直接点 **`/sync-apply`** 或运行 `--apply-pending` 一键平滑重载。
+  - `"idle_auto_refresh"` *（适合家 + 工作室两地 24×7 常开）*：检测到键鼠空闲 ≥ `idle_refresh_sec`（默认 `300s`）且 0 任务运行时，后台静默“优雅退出 → 落盘 → 重新拉起”，人到即用、全程零手动重启。
+  - `"manual"`：静默暂存，等手动重启或执行 `/sync-apply` 时落盘。
+- **冲突自动留档防丢**：覆盖任何体量不同的本地 `.db` 前，自动将旧版备份至 `~/.gemini/agy-sync/conflict-backups/`（保留 7 天），杜绝双端分叉导致消息丢失。
 - **内存与解析安全防线**：
   - 线性复杂度 $O(N)$ 的 `extract_pbtxt_title_span()` 解析器，彻底杜绝引号/反斜杠指数级膨胀及正则灾难性回溯（ReDoS）。
   - `safe_read_small_text()` 强制限制元数据读取上限为 `256 KB`。
@@ -163,6 +167,7 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
   --backup-now        忽略 24 小时冷却，立即向已挂载的目标执行一次冷备份
   --status            查看本机、Language Server、对端连通性、Hub 与队列状态
   --doctor            一键健康体检（检查守护进程 RSS、三端收敛、熔断器与近 10 分钟日志异常）
+  --apply-pending     平滑重载 Antigravity 以应用 pending/ 中暂存的已缓存老对话更新
   --verbose           打印详细调试日志
   --version           输出版本号
 ```
@@ -177,9 +182,13 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
 
 ---
 
-## Antigravity 原生插件集成
+## Antigravity 原生插件与斜杠指令（`/sync`、`/sync-apply`）
 
-安装时附加 `--with-plugin`（或将本仓库放入 `~/.gemini/config/plugins/agy-sync/`），Antigravity 会加载 `AGY Sync` 插件（`plugin.json` + `skills/agy-sync/SKILL.md`），你可以直接在对话中让 Agent 帮你检查 `--status`、处理 `pending/` 队列或触发 `--backup-now`。
+安装时附加 `--with-plugin`（或将插件文件放入 `~/.gemini/config/plugins/agy-sync/`），Antigravity 聊天输入框键入 **`/`** 即可直接看到并点击以下原生指令：
+
+- **`/sync`** — 一键触发双向增量同步并展示实时 `--doctor` 收敛体检报告。
+- **`/sync-apply`** — 一键平滑重载 Antigravity 并应用 `pending/` 队列中的已缓存对话更新，全程无需打开终端。
+- **`/agy-sync`** — 完整运维技能（向导配置、状态诊断、立即冷备份等）。
 
 ---
 
