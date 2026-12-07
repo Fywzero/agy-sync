@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-VERSION = "2.1.1"
+VERSION = "2.1.0"
 
 HOME = Path.home()
 GEMINI_DIR = HOME / ".gemini"

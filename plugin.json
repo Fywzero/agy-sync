@@ -1,7 +1,7 @@
 {
   "name": "agy-sync",
   "displayName": "AGY Sync",
-  "version": "2.1.1",
+  "version": "2.1.0",
   "description": "Event-driven, SQLite-WAL-safe, zero-staging multi-device sync & 3-2-1 backup for Google Antigravity conversations over SSH/Tailscale (includes /sync and /sync-apply slash commands).",
   "suggestedPrompts": [
     "Check agy-sync live topology, peer connectivity, and pending queue status",
