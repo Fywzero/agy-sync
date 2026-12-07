@@ -2800,27 +2800,57 @@ def run_apply_pending_worker(
             )
         except Exception:
             pass
-        deadline = time.time() + 18.0
+        deadline = time.time() + 20.0
         while time.time() < deadline:
-            if get_running_ls_info(use_local_rpc=cfg["sync"]["use_local_rpc"]) is None:
+            ls_gone = get_running_ls_info(use_local_rpc=cfg["sync"]["use_local_rpc"]) is None
+            app_gone = (
+                subprocess.run(
+                    ["/usr/bin/pgrep", "-x", "Antigravity"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                != 0
+            )
+            if ls_gone and app_gone:
                 break
             time.sleep(0.5)
+        time.sleep(1.0)
 
     # Flush pending/ & inbox/ now that language_server has released all open FDs
     run_sync_cycle(cfg, inbox_only=True, verbose=verbose)
     log("Flushed pending queue; syncing remaining deltas.", verbose=True)
 
     if was_running and sys.platform == "darwin":
-        try:
-            subprocess.run(
-                ["/usr/bin/open", "-g", "-a", "Antigravity"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8,
-            )
-            log("Relaunched Antigravity in background.", verbose=True)
-        except Exception as exc:
-            log("WARNING: Failed to relaunch Antigravity: %s" % exc, verbose=True)
+        launched = False
+        for attempt in range(2):
+            try:
+                subprocess.run(
+                    ["/usr/bin/open", "-g", "-a", "Antigravity"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+            except Exception as exc:
+                log("WARNING: Failed to relaunch Antigravity (attempt %d): %s" % (attempt + 1, exc), verbose=True)
+            verify_deadline = time.time() + 6.0
+            while time.time() < verify_deadline:
+                if (
+                    subprocess.run(
+                        ["/usr/bin/pgrep", "-x", "Antigravity"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    ).returncode
+                    == 0
+                ):
+                    launched = True
+                    break
+                time.sleep(0.5)
+            if launched:
+                log("Relaunched Antigravity in background (verified running).", verbose=True)
+                break
+            time.sleep(1.0)
+        if not launched:
+            log("WARNING: Antigravity did not stay running after relaunch attempt.", verbose=True)
     return 0
 
 
