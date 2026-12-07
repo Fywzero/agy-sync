@@ -182,13 +182,16 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
 
 ---
 
-## Antigravity Plugin & Slash Commands (`/sync`, `/sync-apply`)
+## Antigravity Plugin, Slash Commands & Pre-Send Guard Hook
 
-If installed with `--with-plugin` (or copied into `~/.gemini/config/plugins/agy-sync/`), Antigravity loads the `AGY Sync` plugin and exposes native `/` slash commands directly in the chat input menu:
+If installed with `--with-plugin` (or copied into `~/.gemini/config/plugins/agy-sync/`), Antigravity loads the `AGY Sync` plugin (`plugin.json`, `hooks.json`, and 3 skills):
 
 - **`/sync`** — Click once to trigger an immediate bidirectional delta sync and display live `--doctor` convergence status.
 - **`/sync-apply`** — Click once to smoothly reload Antigravity and flush any `pending/` cached-tab updates without touching the terminal.
 - **`/agy-sync`** — Full management skill (setup, `--status`, `--backup-now`, troubleshooting).
+- **`PreInvocation` Fork-Guard Hook (`hooks.json`)**: Automatically checks `pending/` right before a message runs (zero tokens):
+  - If **another** conversation is waiting in `pending/`, shows a non-blocking inline Markdown banner in the chat UI.
+  - If the **current** conversation itself has newer updates in `pending/`, pauses before model execution to prevent a fork and honors `sync.on_pending_send` (`"ask"` first-time choice, `"auto"` auto-refresh, or `"manual"` confirm every time).
 
 ---
 

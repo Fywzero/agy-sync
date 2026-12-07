@@ -421,6 +421,7 @@ def load_config(config_path: Path) -> Dict[str, Any]:
         "remote_python": str(raw_sync.get("remote_python") or "python3").strip(),
         "use_local_rpc": bool(raw_sync.get("use_local_rpc", True)),
         "pending_strategy": str(raw_sync.get("pending_strategy") or "notify").strip(),
+        "on_pending_send": str(raw_sync.get("on_pending_send") or "ask").strip(),
         "idle_refresh_sec": float(raw_sync.get("idle_refresh_sec", DEFAULT_IDLE_REFRESH_SEC)),
         "conflict_backup_enabled": bool(raw_sync.get("conflict_backup_enabled", True)),
     }
@@ -525,6 +526,7 @@ def run_init_wizard(args: argparse.Namespace, config_path: Path) -> int:
             "remote_python": "python3",
             "use_local_rpc": True,
             "pending_strategy": "notify",
+            "on_pending_send": "ask",
             "idle_refresh_sec": int(DEFAULT_IDLE_REFRESH_SEC),
             "conflict_backup_enabled": True,
         },

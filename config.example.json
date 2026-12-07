@@ -31,6 +31,7 @@
     "remote_python": "python3",
     "use_local_rpc": true,
     "pending_strategy": "notify",
+    "on_pending_send": "ask",
     "idle_refresh_sec": 300,
     "conflict_backup_enabled": true
   },

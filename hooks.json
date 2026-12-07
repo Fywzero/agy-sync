@@ -1,0 +1,11 @@
+{
+  "agy-sync-pending-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/pre_invocation_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

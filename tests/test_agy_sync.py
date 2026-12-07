@@ -343,6 +343,65 @@ class TestAgySyncSafetyAndCore(unittest.TestCase):
             self.assertFalse((dst / ".system_generated" / "steps").exists())
             self.assertFalse((dst / ".system_generated" / "logs" / "transcript_full.jsonl").exists())
 
+    def test_pre_invocation_hook_fork_guard_and_inline_notice(self):
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import pre_invocation_hook as hook
+
+        cid_pending = "eeeeeeee-ffff-0000-1111-222222222222"
+        cid_other = "ffffffff-0000-1111-2222-333333333333"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_meta = root / "pending" / "meta"
+            p_meta.mkdir(parents=True)
+            cfg_file = root / "config.json"
+            bypass_file = root / "hook_bypass.json"
+
+            cfg_file.write_text(
+                json.dumps({"machine_name": "Laptop", "sync": {"on_pending_send": "ask"}}),
+                encoding="utf-8",
+            )
+            (p_meta / ("%s.json" % cid_pending)).write_text(
+                json.dumps({"cid": cid_pending, "steps": 42, "mtime": 1700000000.0, "origin": "Studio", "title": "Test Topic"}),
+                encoding="utf-8",
+            )
+
+            orig_pm, orig_cfg, orig_bp = hook.PENDING_META_DIR, hook.CONFIG_FILE, hook.BYPASS_FILE
+            try:
+                hook.PENDING_META_DIR = p_meta
+                hook.CONFIG_FILE = cfg_file
+                hook.BYPASS_FILE = bypass_file
+
+                # 1. Another conversation -> non-blocking zero-token inline notice
+                out_other = hook.evaluate_hook({"conversationId": cid_other, "invocationNum": 1, "lastUserInput": "hi"}, now=1000.0)
+                self.assertNotIn("terminationBehavior", out_other)
+                self.assertIn("Test Topic", out_other["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+                self.assertEqual(out_other["injectSteps"][0]["systemMessage"]["systemMessage"], "")
+
+                # 2. Same conversation (first time, mode="ask") -> terminates before model runs
+                out_same = hook.evaluate_hook({"conversationId": cid_pending, "invocationNum": 1, "lastUserInput": "continue"}, now=1000.0)
+                self.assertEqual(out_same.get("terminationBehavior"), "terminate")
+                self.assertIn("首次同步确认", out_same["injectSteps"][0]["errorMessage"]["userMessage"])
+
+                # 3. Deliberate second re-send within 120s -> bypasses cleanly
+                out_bypass = hook.evaluate_hook({"conversationId": cid_pending, "invocationNum": 1, "lastUserInput": "continue"}, now=1030.0)
+                self.assertEqual(out_bypass, {})
+
+                # 4. Preference reply "每次确认" saves manual mode
+                out_manual = hook.evaluate_hook({"conversationId": cid_pending, "invocationNum": 1, "lastUserInput": "每次确认"}, now=1040.0)
+                self.assertEqual(out_manual.get("terminationBehavior"), "terminate")
+                self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["sync"]["on_pending_send"], "manual")
+
+                # 5. /sync-apply slash command always passes through unblocked
+                out_slash = hook.evaluate_hook({"conversationId": cid_pending, "invocationNum": 1, "lastUserInput": "/sync-apply"}, now=1050.0)
+                self.assertEqual(out_slash, {})
+            finally:
+                hook.PENDING_META_DIR = orig_pm
+                hook.CONFIG_FILE = orig_cfg
+                hook.BYPASS_FILE = orig_bp
+
 
 if __name__ == "__main__":
     unittest.main()

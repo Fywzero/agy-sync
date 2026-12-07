@@ -82,12 +82,15 @@ else
 fi
 
 if [[ "$WITH_PLUGIN" -eq 1 ]]; then
-  mkdir -p "$PLUGIN_DIR/skills/agy-sync" "$PLUGIN_DIR/skills/sync" "$PLUGIN_DIR/skills/sync-apply"
+  mkdir -p "$PLUGIN_DIR/skills/agy-sync" "$PLUGIN_DIR/skills/sync" "$PLUGIN_DIR/skills/sync-apply" "$PLUGIN_DIR/scripts"
   cp "$SCRIPT_DIR/plugin.json" "$PLUGIN_DIR/plugin.json"
+  cp "$SCRIPT_DIR/hooks.json" "$PLUGIN_DIR/hooks.json"
+  cp "$SCRIPT_DIR/scripts/pre_invocation_hook.py" "$PLUGIN_DIR/scripts/pre_invocation_hook.py"
+  chmod +x "$PLUGIN_DIR/scripts/pre_invocation_hook.py"
   cp "$SCRIPT_DIR/skills/agy-sync/SKILL.md" "$PLUGIN_DIR/skills/agy-sync/SKILL.md"
   cp "$SCRIPT_DIR/skills/sync/SKILL.md" "$PLUGIN_DIR/skills/sync/SKILL.md"
   cp "$SCRIPT_DIR/skills/sync-apply/SKILL.md" "$PLUGIN_DIR/skills/sync-apply/SKILL.md"
-  echo "Installed Antigravity Plugin (with /sync, /sync-apply, /agy-sync slash commands) to $PLUGIN_DIR"
+  echo "Installed Antigravity Plugin (with /sync, /sync-apply, /agy-sync & PreInvocation guard hook) to $PLUGIN_DIR"
 fi
 
 if [[ "$OS_NAME" == "Darwin" ]]; then

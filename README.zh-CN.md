@@ -182,13 +182,16 @@ python3 ~/.gemini/agy-sync/agy_sync.py [OPTIONS]
 
 ---
 
-## Antigravity 原生插件与斜杠指令（`/sync`、`/sync-apply`）
+## Antigravity 原生插件、斜杠指令与防分叉 Hook
 
-安装时附加 `--with-plugin`（或将插件文件放入 `~/.gemini/config/plugins/agy-sync/`），Antigravity 聊天输入框键入 **`/`** 即可直接看到并点击以下原生指令：
+安装时附加 `--with-plugin`（或将插件文件放入 `~/.gemini/config/plugins/agy-sync/`），Antigravity 会加载 `AGY Sync` 插件（`plugin.json`、`hooks.json` 与 3 个斜杠技能）：
 
-- **`/sync`** — 一键触发双向增量同步并展示实时 `--doctor` 收敛体检报告。
+- **`/sync`** — 聊天框输入 `/` 点选，一键触发双向增量同步并展示实时 `--doctor` 收敛体检报告。
 - **`/sync-apply`** — 一键平滑重载 Antigravity 并应用 `pending/` 队列中的已缓存对话更新，全程无需打开终端。
 - **`/agy-sync`** — 完整运维技能（向导配置、状态诊断、立即冷备份等）。
+- **`PreInvocation` 防分叉 Hook（`hooks.json`）**：在你发消息、模型启动前自动检测 `pending/`（零 Token 消耗）：
+  - 若**其他对话**有待刷新更新：不打断聊天，在界面内联显示一行轻提示条；
+  - 若**当前对话本身**有对端新记录待刷新：在模型运行前直接拦停防止分叉，并按 `sync.on_pending_send` 偏好处理（首次 `"ask"` 询问一次，可记住 `"auto"` 以后自动刷新或 `"manual"` 每次手动确认）。
 
 ---
 
