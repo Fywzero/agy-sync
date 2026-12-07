@@ -64,7 +64,7 @@ flowchart LR
 - **亚秒级事件驱动同步**：在 macOS 上通过 `select.kqueue()` 监听本地文件变化（`2s` 防抖 / `12s` 最长聚合），配合 SSH `ControlMaster`（`ControlPersist=600`）免握手直推对端 `inbox/`，并用 `poke.trigger` 瞬时唤醒对端导入。
 - **可选 24×7 常驻中继 Hub**：支持配置任意 Linux/SSH 主机作为离线中继（支持局域网优先 + Tailscale 回退），两台电脑无需同时开机即可自动接力；将 `hub` 设为 `null` 即可退化为纯点对点（P2P）直连模式。
 - **无弹窗实时侧边栏刷新**：严格按照“先写 `annotations/<cid>.pbtxt`（确保 `last_user_view_time >= last_modified_time`），再原子替换 `conversations/<cid>.db`”的顺序落盘，并在 `language_server` 运行时通知 `ConversationService/UpdateConversation` 刷新来源前缀。
-- **活跃会话保护队列（`pending/`）**：通过 `lsof` / `/proc/<pid>/fd` 与官方 `product.v1.ConversationService/ListConversations` 接口识别正在运行或打开的会话，自动暂存至 `~/.gemini/agy-sync/pending/`，待会话空闲或关闭 Antigravity 后自动落盘。
+- **活跃会话保护队列（`pending/`）**：通过近期 WAL 写入检测与官方 `product.v1.ConversationService/ListConversations` 运行态（`RUNNING`/`CANCELLING`）精准保护正在运行的对话；空闲对话即使曾被点击过，也会通过原子替换（`os.replace`）直接无感更新，**无需重启 Antigravity**。
 - **内存与解析安全防线**：
   - 线性复杂度 $O(N)$ 的 `extract_pbtxt_title_span()` 解析器，彻底杜绝引号/反斜杠指数级膨胀及正则灾难性回溯（ReDoS）。
   - `safe_read_small_text()` 强制限制元数据读取上限为 `256 KB`。

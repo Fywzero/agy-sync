@@ -64,7 +64,7 @@ flowchart LR
 - **Sub-Second Live Push**: Uses macOS `select.kqueue()` (with `2s` debounce and `12s` ceiling) plus SSH `ControlMaster` connection reuse (`ControlPersist=600`) to push only changed conversations directly to reachable peers' `inbox/` and wake them via `poke.trigger`.
 - **Optional 24×7 Relay Hub**: Supports an always-on Linux/SSH node (with LAN-first / Tailscale fallback targets) so you can shut down or close the lid on one machine and still catch up automatically on the other (`hub: null` disables Hub for pure P2P).
 - **Popup-Free Live Sidebar Refresh**: Always updates `annotations/<cid>.pbtxt` (`last_user_view_time >= last_modified_time`) *before* atomically replacing `conversations/<cid>.db` and notifies the running `ConversationService/UpdateConversation` endpoint when live.
-- **Active-Conversation Protection (`pending/`)**: Inspects `lsof` / `/proc/<pid>/fd` and the official `product.v1.ConversationService/ListConversations` endpoint so active or open conversations are safely staged in `~/.gemini/agy-sync/pending/` until idle or Antigravity closes.
+- **Active-Conversation Protection (`pending/`)**: Checks recent WAL/DB write activity and the official `product.v1.ConversationService/ListConversations` run state (`RUNNING`/`CANCELLING`) so actively running conversations defer to `~/.gemini/agy-sync/pending/`, while idle conversations swap atomically in place without requiring an Antigravity restart.
 - **Safety & Anti-ReDoS Guards**:
   - Linear $O(N)$ `extract_pbtxt_title_span()` parser prevents backslash/quote doubling and catastrophic regex backtracking.
   - `safe_read_small_text()` caps metadata reads at `256 KB`.

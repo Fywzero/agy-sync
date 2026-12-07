@@ -773,11 +773,16 @@ def ls_rpc_post(
 
 
 def get_busy_local_conversations(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
-    """Identify conversations currently open in language_server FD table or actively running via ConversationService."""
+    """Identify conversations actively being written or currently running via ConversationService.
+
+    Deliberately does NOT block on idle cached SQLite file descriptors in language_server,
+    because Antigravity keeps clicked conversation FDs open indefinitely; atomic os.replace()
+    safely swaps idle conversations in place without requiring an Antigravity restart.
+    """
     busy: Set[str] = set()
     convs_dir = LOCAL_AGY / "conversations"
 
-    # 1. Recently modified WAL/DB within last 30s
+    # 1. Recently modified DB/WAL within last 30s (or non-empty WAL written within 60s)
     now = time.time()
     if convs_dir.exists():
         for db_file in convs_dir.glob("*.db"):
@@ -787,56 +792,20 @@ def get_busy_local_conversations(ls_info: Optional[Dict[str, Any]]) -> Set[str]:
             mtime = get_effective_mtime(db_file)
             if (now - mtime) < 30.0:
                 busy.add(cid)
+                continue
+            wal = Path(str(db_file) + "-wal")
+            try:
+                if wal.exists():
+                    wst = wal.stat()
+                    if wst.st_size > 0 and (now - wst.st_mtime) < 60.0:
+                        busy.add(cid)
+            except OSError:
+                pass
 
     if not ls_info:
         return busy
 
-    # 2. Check open file descriptors of local language_server (macOS lsof / Linux /proc/<pid>/fd)
-    if ls_info.get("pid"):
-        prefix = str(convs_dir) + "/"
-        pid_str = str(ls_info["pid"])
-        proc_fd_dir = Path("/proc/%s/fd" % pid_str)
-        if proc_fd_dir.exists():
-            try:
-                for fd_entry in proc_fd_dir.iterdir():
-                    try:
-                        target = os.readlink(str(fd_entry))
-                    except OSError:
-                        continue
-                    if target.startswith(prefix):
-                        fname = target[len(prefix) :]
-                        for suffix in (".db-wal", ".db-shm", ".db"):
-                            if fname.endswith(suffix):
-                                cid = fname[: -len(suffix)]
-                                if UUID_RE.match(cid):
-                                    busy.add(cid)
-                                break
-            except OSError:
-                pass
-        else:
-            lsof_bin = shutil.which("lsof") or (
-                "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None
-            )
-            if lsof_bin:
-                try:
-                    out = subprocess.check_output(
-                        [lsof_bin, "-Fn", "-p", pid_str],
-                        text=True,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    for line in out.splitlines():
-                        if line.startswith("n" + prefix):
-                            fname = line[1 + len(prefix) :]
-                            for suffix in (".db-wal", ".db-shm", ".db"):
-                                if fname.endswith(suffix):
-                                    cid = fname[: -len(suffix)]
-                                    if UUID_RE.match(cid):
-                                        busy.add(cid)
-                                    break
-                except Exception:
-                    pass
-
-    # 3. Check actively running conversations via official ConversationService/ListConversations
+    # 2. Check actively running conversations via official ConversationService/ListConversations
     resp = ls_rpc_post(
         ls_info,
         "/product.v1.ConversationService/ListConversations",
